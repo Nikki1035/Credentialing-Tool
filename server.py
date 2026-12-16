@@ -144,9 +144,9 @@ def api_extract() -> dict:
 
                 # Optional: if formType is "auto", detect it
                 if form_type == "auto" or form_type is None:
-                    form_type = detect_form_type(doc)
+                    form_type = None  # Let extract_provider_data handle auto-detection
 
-                # Extract provider data using the appropriate profile
+                # Extract provider data using the appropriate profile (handles auto-detection)
                 result = extract_provider_data(doc, form_type=form_type, tax_id_query=tax_id_query)
 
                 # Also run the resolver for Tax ID grouping/filtering
@@ -205,16 +205,23 @@ def api_extract() -> dict:
                 if "provider_name" in provider_info:
                     provider_info["name"] = provider_info["provider_name"]
                 
+                # Extract detection info from result
+                detection = result.get("detection", {})
+                detected_form_type = detection.get("form_type", result.get("form_type", "generic"))
+                detected_confidence = detection.get("confidence", 1.0)
+                input_mode = detection.get("input_mode", "unknown")
+                detection_details = detection.get("detection_details", {})
+                
                 merged: dict = {
                     "status": resolved.get("status", "success"),
                     "fileName": fname,
                     "formType": {
-                        "key": result.get("form_type", form_type or "generic"),
-                        "label": result.get("form_type", form_type or "generic").replace(
-                            "_", " "
-                        ).title(),
-                        "confidence": 1.0,
+                        "key": detected_form_type,
+                        "label": detected_form_type.replace("_", " ").title(),
+                        "confidence": round(detected_confidence, 3),
                         "requested": form_type or "auto",
+                        "inputMode": input_mode,
+                        "detectionDetails": detection_details,
                     },
                     "taxIdQuery": tax_id_query,
                     "taxIdsFound": resolved.get("tax_ids_found", []),

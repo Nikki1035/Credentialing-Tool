@@ -21,39 +21,71 @@ from .fields import Observation, extract_observations, normalize_field_value
 # Form-type detection
 # ---------------------------------------------------------------------------
 
-def detect_form_type(doc: Document) -> str:
-    """Auto-detect the form type from the document.
+def detect_form_type(doc: Document) -> dict:
+    """Auto-detect the form type from the document content.
 
-    Returns one of:
-      "caqh_application", "nh_caqh_data_form", "illinois_standard",
-      "louisiana_standardized", "texas_standard", "generic"
+    Returns dict with:
+      - form_type: one of "caqh_application", "nh_caqh_data_form", 
+        "illinois_standard", "louisiana_standardized", "texas_standard", "generic"
+      - confidence: float 0-1
+      - input_mode: "text" | "handwritten" | "mixed"
+      - detection_details: dict with matched patterns
     """
     full_text = doc.text.lower()
+    
+    # Analyze input mode
+    input_mode = _detect_input_mode(doc)
+    
+    # Detection patterns with confidence
+    patterns = [
+        ("caqh_application", r"caqh\s+automatically\s+applies", 0.95),
+        ("nh_caqh_data_form", r"caqh\s+provider\s+data\s+form", 0.95),
+        ("nh_caqh_data_form", r"use this form to enroll a medical practitioner only", 0.9),
+        ("illinois_standard", r"state\s+of\s+illinois", 0.95),
+        ("louisiana_standardized", r"louisiana\s+standardized\s+credentialing", 0.95),
+        ("texas_standard", r"texas\s+standardized\s+credentialing", 0.95),
+    ]
+    
+    matched = []
+    best_confidence = 0.0
+    best_type = "generic"
+    
+    for ftype, pattern, confidence in patterns:
+        if re.search(pattern, full_text):
+            matched.append({"pattern": pattern, "confidence": confidence})
+            if confidence > best_confidence:
+                best_confidence = confidence
+                best_type = ftype
+    
+    return {
+        "form_type": best_type,
+        "confidence": best_confidence if matched else 0.3,
+        "input_mode": input_mode,
+        "detection_details": {
+            "matched_patterns": matched,
+            "total_text_length": len(full_text),
+            "has_native_text": any(p.has_native_text for p in doc.pages),
+            "ocr_pages": doc.ocr_pages,
+        }
+    }
 
-    # --- Texas Standardized Credentialing Application ---
-    if re.search(r"texas\s+standardized\s+credentialing", full_text):
-        return "texas_standard"
 
-    # --- Louisiana Standardized Credentialing Application ---
-    if re.search(r"louisiana\s+standardized\s+credentialing", full_text):
-        return "louisiana_standardized"
-
-    # --- Illinois Standard Form ---
-    if re.search(r"state\s+of\s+illinois", full_text):
-        return "illinois_standard"
-
-    # --- NH CAQH Provider Data Form ---
-    if re.search(r"caqh\s+provider\s+data\s+form", full_text) or re.search(
-        r"use this form to enroll a medical practitioner only", full_text
-    ):
-        return "nh_caqh_data_form"
-
-    # --- CAQH Provider Application ---
-    if re.search(r"caqh\s+automatically\s+applies", full_text):
-        return "caqh_application"
-
-    # Generic fallback
-    return "generic"
+def _detect_input_mode(doc: Document) -> str:
+    """Detect if document is text-based, handwritten, or mixed."""
+    total_pages = len(doc.pages)
+    native_text_pages = sum(1 for p in doc.pages if p.has_native_text)
+    ocr_pages = len(doc.ocr_pages)
+    mixed_pages = sum(1 for p in doc.pages if p.has_native_text and p.ocr_used)
+    
+    if native_text_pages == total_pages and ocr_pages == 0:
+        return "text"
+    elif native_text_pages == 0 and ocr_pages > 0:
+        return "handwritten"
+    elif mixed_pages > 0:
+        return "mixed"
+    elif native_text_pages > 0 and ocr_pages > 0:
+        return "mixed"
+    return "text"
 
 
 # ---------------------------------------------------------------------------
@@ -931,8 +963,20 @@ def extract_provider_data(
     Returns:
         A dict with provider data, tax ID filtering, and form-type metadata.
     """
+    # Handle auto-detection
     if form_type is None:
-        form_type = detect_form_type(doc)
+        detection_result = detect_form_type(doc)
+        form_type = detection_result["form_type"]
+        # Store detection info for output
+        detection_info = detection_result
+    else:
+        # Manual form type specified
+        detection_info = {
+            "form_type": form_type,
+            "confidence": 1.0,
+            "input_mode": "manual",
+            "detection_details": {"manual_override": True}
+        }
 
     form_type = form_type or "generic"
 
@@ -951,6 +995,9 @@ def extract_provider_data(
     if "form_type" not in result:
         result["form_type"] = form_type
 
+    # Add detection info
+    result["detection"] = detection_info
+
     # Post-process: Tax ID filtering logic
     if tax_id_query and result.get("form_type") not in ("generic",):
         # Try to find tax_id from the result dict (different profiles use different keys)
@@ -962,6 +1009,7 @@ def extract_provider_data(
                     "tax_id_query": tax_id_query,
                     "tax_id_matched": False,
                     "note": "Tax ID queried does not match form's Tax ID. No provider data extracted.",
+                    "detection": detection_info,
                 }
             elif result.get("form_type") in ("illinois_standard", "louisiana_standardized", "texas_standard"):
                 result.setdefault("low_confidence_notes", []).append(

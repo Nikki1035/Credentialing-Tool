@@ -20,7 +20,7 @@
         <input type="file" id="fileInput" multiple accept=".pdf,.docx,.jpg,.png,.tiff">
         <p class="hint">or drag & drop files here</p>
 
-        <div class="form-type-chooser" id="formTypeSection" style="display:none;">
+        <div class="form-type-chooser" id="formTypeSection">
           <label for="formType">Form Type</label>
           <select id="formTypeSelect">
             <option value="auto">Auto-detect</option>
@@ -33,7 +33,7 @@
           </select>
         </div>
 
-        <div class="api-params" id="apiParamsSection" style="display:none;">
+        <div class="api-params" id="apiParamsSection">
           <label for="taxId">Tax ID (optional)</label>
           <input type="text" id="taxIdInput" placeholder="e.g. 74-1234567">
         </div>
@@ -52,6 +52,32 @@
           <div class="tax-id-info" id="taxIdInfo">
             Tax ID Query: <span id="taxIdQueryText">—</span> | 
             Matched: <span id="taxIdMatched">—</span>
+          </div>
+        </div>
+
+        <div class="detection-card" id="detectionCard" style="display:none;">
+          <h3>Form Detection</h3>
+          <div class="detection-grid">
+            <div class="detection-item">
+              <span class="detection-label">Detected Form:</span>
+              <span class="detection-value" id="detectedForm">—</span>
+            </div>
+            <div class="detection-item">
+              <span class="detection-label">Confidence:</span>
+              <span class="detection-value" id="detectionConfidence">—</span>
+            </div>
+            <div class="detection-item">
+              <span class="detection-label">Input Mode:</span>
+              <span class="detection-value" id="inputMode">—</span>
+            </div>
+            <div class="detection-item">
+              <span class="detection-label">OCR Pages:</span>
+              <span class="detection-value" id="ocrPages">—</span>
+            </div>
+            <div class="detection-item">
+              <span class="detection-label">Matched Patterns:</span>
+              <span class="detection-value" id="matchedPatterns">—</span>
+            </div>
           </div>
         </div>
 

@@ -20,6 +20,12 @@ document.addEventListener('DOMContentLoaded', function() {
   const taxProfilesCard = document.getElementById('taxProfilesCard');
   const lowConfidenceCard = document.getElementById('lowConfidenceCard');
   const notesCard = document.getElementById('notesCard');
+  const detectionCard = document.getElementById('detectionCard');
+  const detectedForm = document.getElementById('detectedForm');
+  const detectionConfidence = document.getElementById('detectionConfidence');
+  const inputMode = document.getElementById('inputMode');
+  const ocrPages = document.getElementById('ocrPages');
+  const matchedPatterns = document.getElementById('matchedPatterns');
 
   let currentFormType = 'auto';
   let currentTaxId = '';
@@ -62,6 +68,28 @@ document.addEventListener('DOMContentLoaded', function() {
     // NPI and CAQH ID
     npiDisplay.textContent = result.provider?.npi || '—';
     caqhDisplay.textContent = result.provider?.caqh_id || '—';
+
+    // Tax ID info
+    currentTaxId = result.taxIdQuery || '';
+    taxIdQueryText.textContent = currentTaxId || '—';
+    taxIdMatched.textContent = result.queryMatched ? 'Yes' : 'No';
+
+    // Form detection info
+    const formType = result.formType || {};
+    const detection = formType.detectionDetails || {};
+    const inputModeValue = formType.inputMode || 'unknown';
+    const confidence = formType.confidence || 0;
+    const matchedPatternsList = detection.matched_patterns || [];
+
+    detectedForm.textContent = formType.label || formType.key || '—';
+    detectionConfidence.textContent = (confidence * 100).toFixed(1) + '%';
+    inputMode.textContent = inputModeValue.charAt(0).toUpperCase() + inputModeValue.slice(1);
+    ocrPages.textContent = detection.ocr_pages?.length || 0;
+    matchedPatterns.textContent = matchedPatternsList.length > 0 
+      ? matchedPatternsList.map(p => `${p.pattern} (${(p.confidence*100).toFixed(0)}%)`).join(', ')
+      : 'None';
+
+    detectionCard.style.display = 'block';
 
     // Tax ID info
     currentTaxId = result.taxIdQuery || '';

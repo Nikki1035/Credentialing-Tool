@@ -248,7 +248,11 @@ def _clean_street(raw: str) -> str:
         return ""
     if not re.search(r"[A-Za-z]{2,}", s):
         return ""
-    if s.count(":") > 1 or "@" in s:
+    if ":" in s or "@" in s or "?" in s:
+        return ""
+    if re.search(r"\b(?:telephone|fax|group\s+npi|street\s+address)\b", s, re.I):
+        return ""
+    if re.search(r"\b(?:yes|no)\b.{0,3}\b(?:yes|no)\b", s, re.I):
         return ""
     if _looks_like_caption(s) and not re.search(r"\d", s):
         return ""
@@ -264,6 +268,8 @@ def _clean_street(raw: str) -> str:
 def _clean_plain_text(raw: str, *, max_len: int = 140) -> str:
     s = _strip_edges(clean_value(raw, max_len + 40))
     if not s or len(s) < 2 or len(s) > max_len:
+        return ""
+    if ":" in s or "?" in s:
         return ""
     if _has_boilerplate(s) or _looks_like_caption(s):
         return ""
@@ -420,6 +426,8 @@ def normalize_field_value(field: str, raw: object, label_text: str = "") -> str:
         s = _strip_edges(text).lstrip("#").strip()
         s = re.sub(r"^(?:suite|ste|apt|unit|bldg|building|floor|fl|room|rm)\s*[#.:]?\s*", "", s, flags=re.I)
         if not s or len(s) > 18:
+            return ""
+        if s.lower() in {"zip", "state", "city", "county", "phone", "fax", "street", "address", "code"}:
             return ""
         if _has_boilerplate(s) or _looks_like_caption(s):
             return ""

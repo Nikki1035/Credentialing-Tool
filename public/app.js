@@ -35,11 +35,136 @@ document.addEventListener('DOMContentLoaded', function() {
     serverWarning.style.display = 'block';
   }
 
+  let lastResult = null;
+
+  const downloadExcelBtn = document.getElementById('downloadExcelBtn');
+  const downloadCsvBtn = document.getElementById('downloadCsvBtn');
+  const downloadJsonBtn = document.getElementById('downloadJsonBtn');
+
+  // Old export format (Provider Data Manager.html): one row per location
+  if (downloadCsvBtn) downloadCsvBtn.addEventListener('click', function() {
+    if (!lastResult) { alert('Extract a form first.'); return; }
+    const p = lastResult.provider || {};
+    const q = v => '"' + String(v === null || v === undefined ? '' : v).replace(/"/g, '""') + '"';
+    let csv = 'First Name,Last Name,AKA,NPI,Tax ID,Address,City,State,Zip,Phone,Fax,Office Hours\n';
+    const row = (taxId, loc) => [p.first_name||'', p.last_name||'', p.aka||p.alias_name||'',
+      p.individual_npi||p.npi||'', taxId||'', loc.street||'', loc.city||'', loc.state||'',
+      loc.zip||loc.zip_code||'', loc.phone||'', loc.fax||'', loc.hours||''].map(q).join(',') + '\n';
+    let n = 0;
+    (lastResult.taxProfiles || []).forEach(tp => (tp.locations || []).forEach(loc => { csv += row(tp.taxId, loc); n++; }));
+    if (!n) {
+      if (p.primary_location) { csv += row(p.tax_id, p.primary_location); }
+      (p.secondary_locations || []).forEach(loc => { csv += row(p.tax_id, loc); });
+      if (!(p.secondary_locations||[]).length && p.secondary_location) csv += row(p.tax_id, p.secondary_location);
+      (p.covering_locations || []).forEach(loc => { csv += row(p.tax_id, loc); });
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([csv], {type: 'text/csv'}));
+    a.download = 'provider_data_export.csv'; a.click();
+    URL.revokeObjectURL(a.href);
+  });
+  const providerDetailsTable = document.getElementById('providerDetailsTable');
+  const locationsList = document.getElementById('locationsList');
+  const rawJsonPre = document.getElementById('rawJsonPre');
+
+  function flatten(obj, prefix, out) {
+    out = out || {};
+    if (obj === null || obj === undefined) return out;
+    if (Array.isArray(obj)) {
+      obj.forEach((v, i) => flatten(v, prefix + '[' + i + ']', out));
+    } else if (typeof obj === 'object') {
+      Object.keys(obj).forEach(k => flatten(obj[k], prefix ? prefix + '.' + k : k, out));
+    } else if (obj !== '' && obj !== null) {
+      out[prefix] = obj;
+    }
+    return out;
+  }
+
+  function renderProviderDetails(provider) {
+    if (!providerDetailsTable) return;
+    const flat = flatten(provider || {}, '', {});
+    providerDetailsTable.innerHTML = '';
+    const keys = Object.keys(flat).sort();
+    if (!keys.length) { providerDetailsTable.innerHTML = '<tr><td colspan="2">No provider fields extracted.</td></tr>'; return; }
+    keys.forEach(k => {
+      const tr = document.createElement('tr');
+      const td1 = document.createElement('td'); td1.textContent = k;
+      const td2 = document.createElement('td'); td2.textContent = String(flat[k]);
+      tr.appendChild(td1); tr.appendChild(td2);
+      providerDetailsTable.appendChild(tr);
+    });
+  }
+
+  function locationCard(title, loc) {
+    const div = document.createElement('div');
+    div.className = 'location-detail';
+    const h = document.createElement('h4'); h.textContent = title; div.appendChild(h);
+    const flat = flatten(loc || {}, '', {});
+    Object.keys(flat).sort().forEach(k => {
+      const row = document.createElement('div');
+      const lab = document.createElement('span'); lab.className = 'detection-label'; lab.textContent = k + ':';
+      row.appendChild(lab);
+      row.appendChild(document.createTextNode(String(flat[k])));
+      div.appendChild(row);
+    });
+    return div;
+  }
+
+  function renderLocations(result) {
+    if (!locationsList) return;
+    locationsList.innerHTML = '';
+    let count = 0;
+    (result.taxProfiles || []).forEach(tp => {
+      (tp.locations || []).forEach(loc => {
+        locationsList.appendChild(locationCard(
+          (loc.role || 'location') + ' — Tax ID ' + (tp.taxId || loc.tax_id || ''), loc));
+        count++;
+      });
+    });
+    if (!count) {
+      const p = result.provider || {};
+      if (p.primary_location) { locationsList.appendChild(locationCard('primary', p.primary_location)); count++; }
+      (p.secondary_locations || []).forEach((loc, i) => { locationsList.appendChild(locationCard('secondary ' + (i+1), loc)); count++; });
+      if (p.secondary_location && !(p.secondary_locations || []).length) { locationsList.appendChild(locationCard('secondary', p.secondary_location)); count++; }
+      (p.covering_locations || []).forEach((loc, i) => { locationsList.appendChild(locationCard('covering ' + (loc.location_number || (i+1)), loc)); count++; });
+    }
+    if (!count) locationsList.textContent = 'No locations extracted.';
+  }
+
+  if (downloadJsonBtn) downloadJsonBtn.addEventListener('click', function() {
+    if (!lastResult) { alert('Extract a form first.'); return; }
+    const blob = new Blob([JSON.stringify(lastResult, null, 2)], {type: 'application/json'});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = 'provider_extraction.json'; a.click();
+    URL.revokeObjectURL(a.href);
+  });
+
+  if (downloadExcelBtn) downloadExcelBtn.addEventListener('click', function() {
+    if (!lastResult) { alert('Extract a form first.'); return; }
+    setStatus('Building Excel file…');
+    fetch(API_BASE + '/api/export-excel', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(lastResult)
+    }).then(async r => {
+      if (!r.ok) throw new Error('Excel export failed (HTTP ' + r.status + ')');
+      const blob = await r.blob();
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob); a.download = 'provider_extraction.xlsx'; a.click();
+      URL.revokeObjectURL(a.href);
+      setStatus('Excel downloaded: provider_extraction.xlsx');
+    }).catch(e => { console.error(e); setStatus('Excel export failed: ' + e.message); alert('Excel export failed: ' + e.message); });
+  });
+
   function setStatus(msg) { if (statusText) statusText.textContent = msg; }
 
   function showResults() { resultsSection.style.display = 'block'; }
 
   function updateFromResult(result) {
+    lastResult = result;
+    if (rawJsonPre) rawJsonPre.textContent = JSON.stringify(result, null, 2);
+    renderProviderDetails(result.provider || {});
+    renderLocations(result);
     taxProfilesList.innerHTML = '—';
     lowConfidenceList.innerHTML = '—';
     notesList.innerHTML = '—';

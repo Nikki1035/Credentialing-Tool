@@ -185,28 +185,74 @@ def _extract_nh_fields(doc: Document, tax_id_query: Optional[str] = None) -> Dic
     home_email = _first_obs("email", ["same_line", "widget_hint"])
     home_county = _first_obs("county", ["same_line", "widget_hint"])
 
-    # --- Primary practice location ---
-    prim_street = _first_obs("street", ["same_line", "widget_hint"])
-    prim_suite = _first_obs("suite", ["same_line", "widget_hint"])
-    prim_city = _first_obs("city", ["same_line", "widget_hint"])
-    prim_state = _first_obs("state", ["same_line", "widget_hint"])
-    prim_zip = _first_obs("zip", ["same_line", "widget_hint"])
-    prim_county = _first_obs("county", ["same_line", "widget_hint"])
-    prim_phone = _first_obs("phone", ["same_line", "widget_hint"])
-    prim_fax = _first_obs("fax", ["same_line", "widget_hint"])
-    prim_email = _first_obs("email", ["same_line", "widget_hint"])
-    prim_hours = _first_obs("hours", ["same_line", "widget_hint"])
+    # --- Locations segmented by label anchors (Primary / Secondary / Covering #n) ---
+    # Generic labels (Suite/State/Zip/Group NPI/Hours) inherit the most recent
+    # anchor above them, so secondary values are NOT duplicates of primary.
+    def _anchor_key(obs):
+        lbl = (obs.label_text or "").lower()
+        m = re.search(r"covering\s+location\s*#?\s*(\d+)", lbl)
+        if m:
+            return f"covering_{m.group(1)}"
+        if "secondary" in lbl:
+            return "secondary"
+        if "primary" in lbl:
+            return "primary"
+        return None
 
-    # --- Secondary practice location ---
-    sec_street = _first_obs("street", ["same_line", "widget_hint"])
-    sec_suite = _first_obs("suite", ["same_line", "widget_hint"])
-    sec_city = _first_obs("city", ["same_line", "widget_hint"])
-    sec_state = _first_obs("state", ["same_line", "widget_hint"])
-    sec_zip = _first_obs("zip", ["same_line", "widget_hint"])
-    sec_phone = _first_obs("phone", ["same_line", "widget_hint"])
-    sec_fax = _first_obs("fax", ["same_line", "widget_hint"])
-    sec_group_npi = _first_obs("group_npi", ["same_line", "widget_hint"])
-    sec_hours = _first_obs("hours", ["same_line", "widget_hint"])
+    _loc_fields = ["street", "suite", "city", "state", "zip", "county",
+                   "phone", "fax", "email", "hours", "group_npi"]
+    segments: Dict[str, Dict[str, Any]] = {}
+    _sorted_obs = sorted(observations, key=lambda o: (o.page, o.y0, o.x0))
+    current_seg = None
+    for obs in _sorted_obs:
+        # Only same-line/widget observations may switch segments — above/below
+        # observations carry the next block's label with this block's value.
+        if obs.method not in ("same_line", "widget_hint"):
+            continue
+        if obs.field not in _loc_fields and _anchor_key(obs) is None:
+            continue
+        ak = _anchor_key(obs)
+        if ak:
+            current_seg = ak
+            segments.setdefault(current_seg, {})
+        if obs.field in _loc_fields and current_seg and obs.method in ("same_line", "widget_hint"):
+            seg = segments.setdefault(current_seg, {})
+            # Keep first same-line value per field in segment (highest in doc order)
+            if obs.field not in seg and obs.value:
+                seg[obs.field] = obs.value
+    # Fallback: no anchors found -> first values are primary
+    if not segments:
+        segments["primary"] = {}
+        for f in _loc_fields:
+            v = _first_obs(f, ["same_line", "widget_hint"])
+            if v:
+                segments["primary"][f] = v
+
+    def _seg(key, field):
+        return segments.get(key, {}).get(field)
+
+    prim = segments.get("primary", {})
+    sec = segments.get("secondary", {})
+    prim_street, prim_suite, prim_city = prim.get("street"), prim.get("suite"), prim.get("city")
+    prim_state, prim_zip, prim_county = prim.get("state"), prim.get("zip"), prim.get("county")
+    prim_phone, prim_fax, prim_email, prim_hours = prim.get("phone"), prim.get("fax"), prim.get("email"), prim.get("hours")
+    sec_street, sec_suite, sec_city = sec.get("street"), sec.get("suite"), sec.get("city")
+    sec_state, sec_zip = sec.get("state"), sec.get("zip")
+    sec_phone, sec_fax = sec.get("phone"), sec.get("fax")
+    sec_group_npi, sec_hours = sec.get("group_npi"), sec.get("hours")
+    covering_locations = []
+    for _k in sorted(k for k in segments if k.startswith("covering_")):
+        _s = segments[_k]
+        if any(_s.values()):
+            covering_locations.append({
+                "location_number": _k.split("_")[1],
+                "street": _s.get("street"), "suite": _s.get("suite"),
+                "city": _s.get("city"), "state": _s.get("state"),
+                "zip": _s.get("zip"), "county": _s.get("county"),
+                "phone": _s.get("phone"), "fax": _s.get("fax"),
+                "email": _s.get("email"), "hours": _s.get("hours"),
+                "group_npi": _s.get("group_npi"),
+            })
 
     # --- Build result with Tax ID filtering ---
     result: Dict[str, Any] = {
@@ -329,6 +375,7 @@ def _extract_nh_fields(doc: Document, tax_id_query: Optional[str] = None) -> Dic
             "fax": prim_fax,
             "email": prim_email,
             "hours": prim_hours,
+            "group_npi": prim.get("group_npi"),
         },
         "secondary_locations": [
             {
@@ -337,10 +384,15 @@ def _extract_nh_fields(doc: Document, tax_id_query: Optional[str] = None) -> Dic
                 "city": sec_city,
                 "state": sec_state,
                 "zip": sec_zip,
+                "county": sec.get("county"),
                 "phone": sec_phone,
                 "fax": sec_fax,
+                "email": sec.get("email"),
+                "hours": sec_hours,
+                "group_npi": sec_group_npi,
             }
         ] if sec_street or sec_city or sec_state else [],
+        "covering_locations": covering_locations,
         "office_manager": office_manager,
         "billing_contact": billing_contact,
         "dea_number": dea_number,

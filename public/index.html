@@ -90,6 +90,24 @@
           </div>
         </div>
 
+        <div class="export-bar">
+          <button type="button" class="choose-btn" id="downloadExcelBtn">Download Excel (.xlsx)</button>
+          <button type="button" class="choose-btn secondary-btn" id="downloadCsvBtn">Download CSV (old format)</button>
+          <button type="button" class="choose-btn secondary-btn" id="downloadJsonBtn">Download JSON</button>
+        </div>
+
+        <div class="card" id="providerDetailsCard">
+          <h3>Provider Details</h3>
+          <p class="subtle">All extracted provider fields</p>
+          <table class="field-table" id="providerDetailsTable"></table>
+        </div>
+
+        <div class="card" id="locationsCard">
+          <h3>Locations</h3>
+          <p class="subtle">Primary, secondary and covering locations per Tax ID</p>
+          <div id="locationsList">—</div>
+        </div>
+
         <div class="tax-profiles-card" id="taxProfilesCard">
           <h3>Tax ID Profiles</h3>
           <p class="subtle">Locations grouped by Tax ID</p>
@@ -97,6 +115,11 @@
             —
           </div>
         </div>
+
+        <details class="card" id="rawJsonCard">
+          <summary>Raw JSON response</summary>
+          <pre id="rawJsonPre"></pre>
+        </details>
 
         <div class="low-confidence-card" id="lowConfidenceCard">
           <h3>Low-Confidence OCR Notes</h3>

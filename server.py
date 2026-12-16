@@ -87,6 +87,115 @@ def api_forms() -> dict:
     return _build_form_type_chooser(), 200
 
 
+def _flatten(d, prefix="", out=None):
+    out = out if out is not None else {}
+    if isinstance(d, dict):
+        for k, v in d.items():
+            _flatten(v, f"{prefix}.{k}" if prefix else str(k), out)
+    elif isinstance(d, list):
+        for i, v in enumerate(d):
+            _flatten(v, f"{prefix}[{i}]", out)
+    else:
+        out[prefix] = "" if d is None else (", ".join(str(x) for x in d) if isinstance(d, list) else d)
+    return out
+
+
+@app.post("/api/export-excel")
+def api_export_excel():
+    """Accept a JSON extraction result and return it as .xlsx.
+
+    Sheets: Provider (field/value), Locations (one row per location).
+    """
+    try:
+        from io import BytesIO
+        from flask import send_file
+        from openpyxl import Workbook
+        from openpyxl.styles import Font, Alignment
+    except Exception as e:
+        return {"error": f"Excel export unavailable (openpyxl missing): {e}"}, 500
+
+    payload = request.get_json(silent=True) or {}
+    # Support {results:[...]} multi-file shape
+    if isinstance(payload.get("results"), list) and payload["results"]:
+        payload = payload["results"][0]
+    provider = payload.get("provider") or {}
+
+    wb = Workbook()
+    # --- Sheet 1: Provider ---
+    ws = wb.active
+    ws.title = "Provider"
+    ws.append(["Field", "Value"])
+    for c in ws[1]:
+        c.font = Font(bold=True)
+    meta = {
+        "fileName": payload.get("fileName", ""),
+        "formType.key": (payload.get("formType") or {}).get("key", ""),
+        "formType.confidence": (payload.get("formType") or {}).get("confidence", ""),
+        "formType.inputMode": (payload.get("formType") or {}).get("inputMode", ""),
+        "taxIdQuery": payload.get("taxIdQuery") or "",
+        "queryMatched": payload.get("queryMatched", ""),
+        "taxIdsFound": ", ".join(payload.get("taxIdsFound") or []),
+    }
+    for k, v in meta.items():
+        ws.append([k, v])
+    for k, v in sorted(_flatten(provider).items()):
+        ws.append([k, v])
+    ws.column_dimensions["A"].width = 42
+    ws.column_dimensions["B"].width = 70
+    for row in ws.iter_rows(min_row=2):
+        for c in row:
+            c.alignment = Alignment(vertical="top", wrap_text=True)
+
+    # --- Sheet 2: Locations (old export columns first, then extra real fields) ---
+    ws2 = wb.create_sheet("Locations")
+    headers = ["First Name", "Last Name", "AKA", "NPI", "Tax ID", "Address",
+               "City", "State", "Zip", "Phone", "Fax", "Office Hours",
+               "Suite", "County", "Email", "Group NPIs", "Role", "Pages", "Confidence"]
+    ws2.append(headers)
+    for c in ws2[1]:
+        c.font = Font(bold=True)
+    _fn = provider.get("first_name") or (payload.get("provider") or {}).get("first_name", "")
+    _ln = provider.get("last_name") or ""
+    _aka = provider.get("aka") or provider.get("alias_name") or ""
+    _npi = provider.get("individual_npi") or provider.get("npi") or ""
+    def _loc_row(tax_id, role, loc, pages="", conf=""):
+        return [
+            _fn, _ln, _aka, _npi, tax_id or "", loc.get("street", "") or "",
+            loc.get("city", "") or "", loc.get("state", "") or "",
+            loc.get("zip") or loc.get("zip_code", "") or "", loc.get("phone", "") or "",
+            loc.get("fax", "") or "", loc.get("hours", "") or "",
+            loc.get("suite", "") or "", loc.get("county", "") or "",
+            loc.get("email", "") or "",
+            ", ".join(loc.get("group_npis") or []) or (loc.get("group_npi") or ""),
+            role or "", ", ".join(str(p) for p in (pages or [])), conf,
+        ]
+    rows = []
+    for tp in payload.get("taxProfiles") or []:
+        for loc in tp.get("locations") or []:
+            rows.append(_loc_row(tp.get("taxId") or loc.get("tax_id") or "",
+                                 loc.get("role", ""), loc, loc.get("pages") or [], loc.get("confidence", "")))
+    if not rows:
+        # Fall back to provider primary/secondary/covering locations
+        if provider.get("primary_location"):
+            rows.append(_loc_row(provider.get("tax_id", ""), "primary", provider["primary_location"]))
+        for i, loc in enumerate(provider.get("secondary_locations") or []):
+            rows.append(_loc_row(provider.get("tax_id", ""), f"secondary_{i+1}", loc))
+        if not (provider.get("secondary_locations") or []) and provider.get("secondary_location"):
+            rows.append(_loc_row(provider.get("tax_id", ""), "secondary", provider["secondary_location"]))
+        for loc in provider.get("covering_locations") or []:
+            rows.append(_loc_row(provider.get("tax_id", ""), f"covering_{loc.get('location_number','')}", loc))
+    for r in rows:
+        ws2.append(r)
+    for col in ws2.columns:
+        ws2.column_dimensions[col[0].column_letter].width = 20
+
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return send_file(buf, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                     as_attachment=True, download_name="provider_extraction.xlsx")
+
+
 @app.post("/api/extract")
 def api_extract() -> dict:
     """Extract provider data from uploaded files.
@@ -171,7 +280,7 @@ def api_extract() -> dict:
                     # Primary location
                     "primary_location", "street", "suite", "city", "state", "zip", "county",
                     # Secondary locations
-                    "secondary_location", "secondary_locations",
+                    "secondary_location", "secondary_locations", "covering_locations", "taxonomy",
                     # Contact
                     "phone", "fax", "email", "office_manager", "billing_contact",
                     # IDs

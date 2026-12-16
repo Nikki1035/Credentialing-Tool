@@ -258,123 +258,95 @@ def resolve_provider(
     # Collect all location-relevant observations
     # We'll build location records from the observed fields
 
-    # First, identify all unique tax IDs and their associated locations
+    # --- Segment observations by location anchors (Primary/Secondary/Covering) ---
+    import re as _re
+    def _anchor_key(obs):
+        lbl = (obs.label_text or "").lower()
+        m = _re.search(r"covering\s+location\s*#?\s*(\d+)", lbl)
+        if m:
+            return f"covering_{m.group(1)}"
+        if "secondary" in lbl:
+            return "secondary"
+        if "primary" in lbl:
+            return "primary"
+        return None
+
+    _method_rank = {"same_line": 0, "widget_hint": 0, "above": 1, "below": 2}
+    _loc_fields = ["street", "suite", "city", "state", "zip", "county",
+                   "phone", "fax", "email", "hours", "group_npi"]
+    # segments: key -> field -> list[Observation]
+    _segments: dict[str, dict[str, list[Observation]]] = {}
+    _current = None
+    for obs in sorted(observations, key=lambda o: (o.page, o.y0, o.x0)):
+        if obs.method not in ("same_line", "widget_hint"):
+            continue
+        ak = _anchor_key(obs)
+        if ak:
+            _current = ak
+            _segments.setdefault(_current, {})
+        if obs.field in _loc_fields and _current and obs.value:
+            _segments.setdefault(_current, {}).setdefault(obs.field, []).append(obs)
+    if not _segments:
+        _segments = {"primary": {}}
+        for f in _loc_fields:
+            if by_field.get(f):
+                _segments["primary"][f] = list(by_field[f])
+
+    def _best(cands):
+        if not cands:
+            return None, 0.0
+        best = min(cands, key=lambda o: (_method_rank.get(o.method, 3), -o.confidence))
+        return best.value, best.confidence
+
+    _global_ind_npi = ""
+    for o in by_field.get("individual_npi", []):
+        if o.method in ("same_line", "widget_hint"):
+            _global_ind_npi = o.value
+            break
+    if not _global_ind_npi and by_field.get("individual_npi"):
+        _global_ind_npi = by_field["individual_npi"][0].value
+
+    _seg_order = {"primary": 0, "secondary": 1}
     for tax_id_value in tax_ids_found:
-        # Collect observations associated with this tax ID
-        # Heuristic: observations on same page(s) with nearby geometry
-        tx_obs: list[Observation] = []
-        for obs in observations:
-            if obs.field in ("tax_id", "primary_tax_id") and obs.value == tax_id_value:
-                tx_obs.append(obs)
-
-        # Also collect related fields that belong to this tax ID
-        # by looking at same_page or nearby observations
-        for field in ["street", "suite", "city", "state", "zip", "county",
-                      "phone", "fax", "email", "hours",
-                      "group_npi", "individual_npi",
-                      "practice_name", "group_corporate_name",
-                      "location_number", "site_number"]:
-            for obs in by_field.get(field, []):
-                # Simple heuristic: if tax_id is nearby (same page), include
-                if obs.page in {o.page for o in tx_obs} or obs.page in [o.page for o in observations if o.field == "tax_id" and o.value == tax_id_value]:
-                    pass  # we'll collect below
-
-        # Build a location record for this tax ID
-        # We need to gather all the location fields associated with this tax ID
-
-        # Gather location fields
-        street = ""
-        suite = ""
-        city = ""
-        state = ""
-        zip_code = ""
-        county = ""
-        phone = ""
-        fax = ""
-        email = ""
-        hours = ""
-        group_npis: list[str] = []
-        individual_npi = ""
-        practice_name = ""
-        group_corporate_name = ""
-        location_number = ""
-        site_number = ""
-        role = "additional"  # default
-
-        # Collect values from observations, preferring same_line/widget_hint
-        for obs in observations:
-            # Skip if this observation is for a different tax ID
-            if obs.field in ("tax_id", "primary_tax_id") and obs.value != tax_id_value:
-                # Still include if it's the only tax ID in the form
+        for seg_key in sorted(_segments.keys(), key=lambda k: (_seg_order.get(k, 50), k)):
+            seg = _segments[seg_key]
+            vals: dict[str, str] = {}
+            confs: list[float] = []
+            seg_pages: set[int] = set()
+            for f in _loc_fields:
+                v, c = _best(seg.get(f, []))
+                if v:
+                    vals[f] = v
+                    confs.append(c)
+                    seg_pages.update(o.page for o in seg.get(f, []) if o.value == v)
+            if not vals:
                 continue
-
-            f = obs.field
-            val = obs.value
-
-            # Map observations to location fields
-            if f == "street" and not street:
-                street = val
-            elif f == "suite" and not suite:
-                suite = val
-            elif f == "city" and not city:
-                city = val
-            elif f == "state" and not state:
-                state = val
-            elif f == "zip" and not zip_code:
-                zip_code = val
-            elif f == "county" and not county:
-                county = val
-            elif f == "phone" and not phone:
-                phone = val
-            elif f == "fax" and not fax:
-                fax = val
-            elif f == "email" and not email:
-                email = val
-            elif f == "hours" and not hours:
-                hours = val
-            elif f == "group_npi" and val not in group_npis:
-                group_npis.append(val)
-            elif f == "individual_npi" and not individual_npi:
-                individual_npi = val
-            elif f == "practice_name" and not practice_name:
-                practice_name = val
-            elif f == "group_corporate_name" and not group_corporate_name:
-                group_corporate_name = val
-            elif f == "location_number":
-                location_number = val
-            elif f == "site_number":
-                site_number = val
-
-        # Infer role
-        role = _infer_role(location_number or "", location_number or "", observations)
-
-        # Build location record
-        loc_id = f"loc_{tax_id_value}_{role}_{len(locations_by_tax_id[tax_id_value])}"
-        loc = LocationRecord(
-            location_id=loc_id,
-            role=role,
-            street=street,
-            suite=suite,
-            city=city,
-            state=state,
-            zip_code=zip_code,
-            county=county,
-            phone=phone,
-            fax=fax,
-            email=email,
-            hours=hours,
-            group_npis=group_npis,
-            individual_npi=individual_npi,
-            tax_id=tax_id_value,
-            tax_id_role=role,
-            pages=list(set(obs.page for obs in observations if obs.field in ("street", "city", "state", "zip") and obs.value)),
-            evidence=[],
-            confidence=0.8,  # base confidence; can be refined
-            low_confidence=False,
-            notes=[],
-        )
-
-        locations_by_tax_id[tax_id_value].append(loc.to_dict())
+            role = "covering" if seg_key.startswith("covering") else seg_key
+            loc_id = f"loc_{tax_id_value}_{seg_key}_{len(locations_by_tax_id[tax_id_value])}"
+            loc = LocationRecord(
+                location_id=loc_id,
+                role=role,
+                street=vals.get("street", ""),
+                suite=vals.get("suite", ""),
+                city=vals.get("city", ""),
+                state=vals.get("state", ""),
+                zip_code=vals.get("zip", ""),
+                county=vals.get("county", ""),
+                phone=vals.get("phone", ""),
+                fax=vals.get("fax", ""),
+                email=vals.get("email", ""),
+                hours=vals.get("hours", ""),
+                group_npis=[vals["group_npi"]] if vals.get("group_npi") else [],
+                individual_npi=_global_ind_npi,
+                tax_id=tax_id_value,
+                tax_id_role=role,
+                pages=sorted(seg_pages),
+                evidence=[],
+                confidence=round(sum(confs) / len(confs), 3) if confs else 0.8,
+                low_confidence=False,
+                notes=[],
+            )
+            locations_by_tax_id[tax_id_value].append(loc.to_dict())
 
     # --- Tax ID filtering ---
     available_tax_ids: list[str] = []

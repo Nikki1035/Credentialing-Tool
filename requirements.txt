@@ -12,6 +12,9 @@ Flask>=3.0.0  # Local API server (127.0.0.1:5000)
 # Image processing
 Pillow>=10.0.0  # Image loading, conversion, preprocessing
 
+# Excel export
+openpyxl>=3.1.0  # .xlsx export for extraction results
+
 # System dependencies (NOT pip installable)
 # - Tesseract OCR engine: https://github.com/UB-Mannheim/tesseract/wiki
 #   Windows: download installer, add to PATH

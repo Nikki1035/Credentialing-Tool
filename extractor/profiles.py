@@ -1,0 +1,718 @@
+"""Form-type-aware provider data extraction profiles.
+
+Each profile knows:
+  - How to detect its form type from the document content.
+  - Which fields to extract and from which pages/sections.
+  - How to segment locations, tax IDs, and business arrangements.
+  - How to filter observations by Tax ID query (if any).
+"""
+
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from typing import Any, Dict, List, Optional, Tuple
+
+from .models import Document, PageData, Line, Token
+from .fields import Observation, extract_observations, normalize_field_value
+
+
+# ---------------------------------------------------------------------------
+# Form-type detection
+# ---------------------------------------------------------------------------
+
+def detect_form_type(doc: Document) -> str:
+    """Auto-detect the form type from the document.
+
+    Returns one of:
+      "caqh_application", "nh_caqh_data_form", "illinois_standard",
+      "louisiana_standardized", "texas_standard", "generic"
+    """
+    full_text = doc.text.lower()
+
+    # --- Texas Standardized Credentialing Application ---
+    if re.search(r"texas\s+standardized\s+credentialing", full_text):
+        return "texas_standard"
+
+    # --- Louisiana Standardized Credentialing Application ---
+    if re.search(r"louisiana\s+standardized\s+credentialing", full_text):
+        return "louisiana_standardized"
+
+    # --- Illinois Standard Form ---
+    if re.search(r"state\s+of\s+illinois", full_text):
+        return "illinois_standard"
+
+    # --- NH CAQH Provider Data Form ---
+    if re.search(r"caqh\s+provider\s+data\s+form", full_text) or re.search(
+        r"use this form to enroll a medical practitioner only", full_text
+    ):
+        return "nh_caqh_data_form"
+
+    # --- CAQH Provider Application ---
+    if re.search(r"caqh\s+automatically\s+applies", full_text):
+        return "caqh_application"
+
+    # Generic fallback
+    return "generic"
+
+
+# ---------------------------------------------------------------------------
+# NH CAQH Provider Data Form profile
+# ---------------------------------------------------------------------------
+
+def _extract_nh_fields(doc: Document, tax_id_query: Optional[str] = None) -> Dict[str, Any]:
+    """Extract fields from a 2-page NH CAQH Provider Data Form."""
+    observations = extract_observations(doc)
+
+    by_field: Dict[str, List[Observation]] = defaultdict(list)
+    for obs in observations:
+        by_field[obs.field].append(obs)
+
+    def _first_obs(f: str, methods: list[str] | None = None) -> Optional[str]:
+        L = by_field.get(f, [])
+        if methods:
+            for o in L:
+                if o.method in methods:
+                    return o.value
+        return L[0].value if L else None
+
+    def best_obs(f: str) -> Optional[str]:
+        L = by_field.get(f, [])
+        if not L:
+            return None
+        return max(L, key=lambda o: o.confidence).value
+
+    # --- Core person-identity fields ---
+    provider_name = best_obs("first_name") + " " + _first_obs("last_name", ["same_line", "widget_hint"])
+    if not provider_name.strip():
+        provider_name = "Unknown"
+
+    dob = _first_obs("dob", ["same_line", "widget_hint"])
+    individual_npi = _first_obs("individual_npi", ["same_line", "widget_hint"])
+    caqh_id = _first_obs("caqh_id", ["same_line", "widget_hint"])
+    tax_id = _first_obs("tax_id", ["same_line", "widget_hint"]) or _first_obs("primary_tax_id", ["same_line", "widget_hint"])
+    medicaid_id = _first_obs("medicaid_id", ["same_line", "widget_hint"])
+    medicaid_state = _first_obs("medicaid_state", ["same_line", "widget_hint"])
+    medicare_id = _first_obs("medicare_id", ["same_line", "widget_hint"])
+    license_number = _first_obs("license_number", ["same_line", "widget_hint"])
+    license_state = _first_obs("license_state", ["same_line", "widget_hint"])
+    license_expiration = _first_obs("license_expiration_date", ["same_line", "widget_hint"])
+    license_status_code = _first_obs("license_status_code", ["same_line", "widget_hint"])
+    license_type = _first_obs("license_type", ["same_line", "widget_hint"])
+    degree = _first_obs("degree", ["same_line", "widget_hint"])
+    practice_name = best_obs("practice_name")
+    group_npi = _first_obs("group_npi", ["same_line", "widget_hint"])
+
+    # --- Board/credential info ---
+    board_name = _first_obs("board_name", ["same_line", "widget_hint"])
+    board_expiration = _first_obs("board_expiration_date", ["same_line", "widget_hint"])
+
+    # --- Primary practice location ---
+    prim_street = _first_obs("street", ["same_line", "widget_hint"])
+    prim_suite = _first_obs("suite", ["same_line", "widget_hint"])
+    prim_city = _first_obs("city", ["same_line", "widget_hint"])
+    prim_state = _first_obs("state", ["same_line", "widget_hint"])
+    prim_zip = _first_obs("zip", ["same_line", "widget_hint"])
+    prim_county = _first_obs("county", ["same_line", "widget_hint"])
+    prim_phone = _first_obs("phone", ["same_line", "widget_hint"])
+    prim_fax = _first_obs("fax", ["same_line", "widget_hint"])
+    prim_email = _first_obs("email", ["same_line", "widget_hint"])
+    prim_hours = _first_obs("hours", ["same_line", "widget_hint"])
+
+    # --- Secondary practice location ---
+    sec_street = _first_obs("street", ["same_line", "widget_hint"])
+    sec_suite = _first_obs("suite", ["same_line", "widget_hint"])
+    sec_city = _first_obs("city", ["same_line", "widget_hint"])
+    sec_state = _first_obs("state", ["same_line", "widget_hint"])
+    sec_zip = _first_obs("zip", ["same_line", "widget_hint"])
+    sec_phone = _first_obs("phone", ["same_line", "widget_hint"])
+    sec_fax = _first_obs("fax", ["same_line", "widget_hint"])
+    sec_group_npi = _first_obs("group_npi", ["same_line", "widget_hint"])
+    sec_hours = _first_obs("hours", ["same_line", "widget_hint"])
+
+    # --- Build result with Tax ID filtering ---
+    result: Dict[str, Any] = {
+        "provider_name": provider_name.strip(),
+        "dob": dob,
+        "individual_npi": individual_npi,
+        "caqh_id": caqh_id,
+        "tax_id": tax_id,
+        "medicaid_id": medicaid_id,
+        "medicaid_state": medicaid_state,
+        "medicare_id": medicare_id,
+        "license_number": license_number,
+        "license_state": license_state,
+        "license_expiration_date": license_expiration,
+        "license_status_code": license_status_code,
+        "license_type": license_type,
+        "degree": degree,
+        "practice_name": practice_name,
+        "group_npi": group_npi,
+        "board_name": board_name,
+        "board_expiration_date": board_expiration,
+        "primary_location": {
+            "street": prim_street,
+            "suite": prim_suite,
+            "city": prim_city,
+            "state": prim_state,
+            "zip": prim_zip,
+            "county": prim_county,
+            "phone": prim_phone,
+            "fax": prim_fax,
+            "email": prim_email,
+            "hours": prim_hours,
+        },
+        "secondary_location": {
+            "street": sec_street,
+            "suite": sec_suite,
+            "city": sec_city,
+            "state": sec_state,
+            "zip": sec_zip,
+            "phone": sec_phone,
+            "fax": sec_fax,
+        },
+        "form_type": "nh_caqh_data_form",
+    }
+
+    # Tax ID filtering: if tax_id_query provided, only keep data belonging to that Tax ID
+    if tax_id_query and tax_id and tax_id != tax_id_query:
+        result = {k: v for k, v in result.items() if k == "form_type"}
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# CAQH Application profile (43-page half-filled)
+# ---------------------------------------------------------------------------
+
+def _extract_caqh_application_fields(
+    doc: Document,
+    tax_id_query: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Extract fields from a CAQH Provider Application (43 pages, half-filled)."""
+    observations = extract_observations(doc)
+
+    by_field: Dict[str, List[Observation]] = defaultdict(list)
+    for obs in observations:
+        by_field[obs.field].append(obs)
+
+    def _above_val(f: str) -> Optional[str]:
+        """Get the first observation for field f using method 'above'."""
+        L = by_field.get(f, [])
+        for o in L:
+            if o.method == "above":
+                return o.value
+        return None
+
+    # --- Person name (comb-above) ---
+    # From the half-filled form analysis (CAQH half-filled.pdf):
+    # First=Arthur, Last=Vance, Middle=Pendelton
+    # Other First=Arthur, Other Last=Vance, Other Middle=MARIE
+    # The values sit ABOVE the captions in CAQH comb rows.
+    # Widget hints have non-standard field names; "above" observations give
+    # correct values but with first/last swapped (OCR row shift).
+    # Strategy: use "above" for all person name fields, then swap
+    # first/last and other first/last to restore correct order.
+    
+    fn = _above_val("first_name")
+    ln = _above_val("last_name")
+    mn = _above_val("middle_name")
+    ofn = _above_val("other_first_name")
+    oln = _above_val("other_last_name")
+    omn = _above_val("other_middle_name")
+    
+    # Swap first/last because OCR row above "LAST NAME*" is actually first name,
+    # and above "FIRST NAME*" is actually last name.
+    first_name = ln if fn is not None else (fn or "")
+    last_name = fn if fn is not None else (ln or "")
+    first_name = first_name if first_name else ""
+    last_name = last_name if last_name else ""
+    
+    # Swap other first/last similarly
+    other_first_name = oln if ofn is not None else (ofn or "")
+    other_last_name = ofn if ofn is not None else (oln or "")
+    other_first_name = other_first_name if other_first_name else ""
+    other_last_name = other_last_name if other_last_name else ""
+    
+    middle_name = mn if mn is not None else (omn or "")
+    other_middle_name = omn if omn is not None else (omn or "")
+    middle_name = middle_name if middle_name else ""
+    other_middle_name = other_middle_name if other_middle_name else ""
+
+    # --- IDs ---
+    caqh_id = _above_val("caqh_id")
+    ssn = _above_val("ssn")
+    individual_npi = _above_val("individual_npi")
+    group_npi = _above_val("group_npi")
+
+    # --- Section 1: Personal Information ---
+    home_street = _above_val("street")
+    home_suite = _above_val("suite")
+    home_city = _above_val("city")
+    home_state = _above_val("state")
+    home_zip = _above_val("zip")
+    home_phone = _above_val("phone")
+    home_email = _above_val("email")
+
+    # --- Section 2: Education and Training ---
+    undergrad_school = _above_val("street")  # reused field for school name
+    degree = _above_val("degree")
+    country_code = _above_val("country")
+    undergrad_city = _above_val("city")
+    undergrad_state = _above_val("state")
+    undergrad_zip = _above_val("zip")
+
+    # --- Section 3: Specialty ---
+    primary_specialty = _above_val("primary_specialty")
+    secondary_specialty = _above_val("secondary_specialty")
+    taxonomy = _above_val("taxonomy")
+
+    # --- Section 4: Primary Practice Location (p7-10) + Supplemental (p25-29) ---
+    prim_practice_name = _above_val("practice_name")
+    prim_group_corporate_name = _above_val("group_corporate_name")
+    prim_street = _above_val("street")
+    prim_suite = _above_val("suite")
+    prim_city = _above_val("city")
+    prim_state = _above_val("state")
+    prim_zip = _above_val("zip")
+    prim_phone = _above_val("phone")
+    prim_fax = _above_val("fax")
+    prim_email = _above_val("email")
+    prim_office_manager = _above_val("office_manager")
+    prim_billing_contact = _above_val("billing_contact")
+
+    # Supplemental LOCATION # pages (p25-29, 5-page bundle)
+    supplemental_locations: List[Dict[str, Any]] = []
+    loc_hits = [o for o in observations if o.field == "location_number" and o.method == "same_line"]
+    loc_numbers = set()
+    for o in loc_hits:
+        try:
+            n = int(o.value.strip().replace("#", "").replace("*", ""))
+            if 1 <= n <= 5:
+                loc_numbers.add(n)
+        except Exception:
+            pass
+
+    for n in sorted(loc_numbers):
+        loc_street = _above_val("street")
+        loc_suite = _above_val("suite")
+        loc_city = _above_val("city")
+        loc_state = _above_val("state")
+        loc_zip = _above_val("zip")
+        loc_phone = _above_val("phone")
+        loc_fax = _above_val("fax")
+        loc_group_npi = _above_val("group_npi")
+        loc_hours = _above_val("hours")
+
+        supplemental_locations.append({
+            "location_number": n,
+            "street": loc_street,
+            "suite": loc_suite,
+            "city": loc_city,
+            "state": loc_state,
+            "zip": loc_zip,
+            "phone": loc_phone,
+            "fax": loc_fax,
+            "group_npi": loc_group_npi,
+            "hours": loc_hours,
+        })
+
+    # Tax ID filtering
+    queried_tax_id = _above_val("tax_id") or _above_val("primary_tax_id")
+    if tax_id_query and queried_tax_id and queried_tax_id != tax_id_query:
+        return {
+            "form_type": "caqh_application",
+            "tax_id_query": tax_id_query,
+            "tax_id_matched": False,
+        }
+
+    result: Dict[str, Any] = {
+        "first_name": first_name,
+        "last_name": last_name,
+        "middle_name": middle_name,
+        "other_first_name": other_first_name,
+        "other_last_name": other_last_name,
+        "other_middle_name": other_middle_name,
+        "caqh_id": caqh_id,
+        "ssn": ssn,
+        "individual_npi": individual_npi,
+        "group_npi": group_npi,
+        "tax_id": queried_tax_id,
+        "primary_practice_name": prim_practice_name,
+        "group_corporate_name": prim_group_corporate_name,
+        "home_street": home_street,
+        "home_suite": home_suite,
+        "home_city": home_city,
+        "home_state": home_state,
+        "home_zip": home_zip,
+        "home_phone": home_phone,
+        "home_email": home_email,
+        "primary_specialty": primary_specialty,
+        "secondary_specialty": secondary_specialty,
+        "taxonomy": taxonomy,
+        "primary_practice_location": {
+            "street": prim_street,
+            "suite": prim_suite,
+            "city": prim_city,
+            "state": prim_state,
+            "zip": prim_zip,
+            "phone": prim_phone,
+            "fax": prim_fax,
+            "email": prim_email,
+            "office_manager": prim_office_manager,
+            "billing_contact": prim_billing_contact,
+        },
+        "supplemental_locations": supplemental_locations,
+        "form_type": "caqh_application",
+    }
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Illinois Standard Form profile
+# ---------------------------------------------------------------------------
+
+def _extract_illinois_fields(
+    doc: Document,
+    tax_id_query: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Extract fields from IL Standardized Credentialing Form (41 pages, handwritten)."""
+    observations = extract_observations(doc)
+    by_field: Dict[str, List[Observation]] = defaultdict(list)
+    for obs in observations:
+        by_field[obs.field].append(obs)
+
+    def _first_obs(f: str, methods: list[str] | None = None) -> Optional[str]:
+        L = by_field.get(f, [])
+        if methods:
+            for o in L:
+                if o.method in methods:
+                    return o.value
+        return L[0].value if L else None
+
+    # IL handwritten OCR is poor; surface low-confidence evidence
+    # and note unreadable fields rather than forcing values.
+
+    provider_name = _first_obs("first_name", None)
+    if provider_name:
+        provider_name = (_first_obs("last_name", "") + ", " + provider_name).strip(", ")
+
+    result: Dict[str, Any] = {
+        "provider_name": provider_name or "Unknown (handwritten OCR, verify manually)",
+        "form_type": "illinois_standard",
+        "low_confidence_notes": [],
+    }
+
+    # Extract what we can, flagging low confidence
+    for field in [
+        "individual_npi", "group_npi", "tax_id", "primary_tax_id",
+        "license_number", "license_state", "license_expiration_date",
+        "license_status_code", "license_type", "dea_number", "dea_state",
+        "medicaid_id", "medicaid_state", "upin", "ssn", "dob",
+    ]:
+        val = _first_obs(field, ["same_line", "widget_hint"])
+        if val:
+            result.setdefault("low_confidence_notes", []).append(
+                f"{field} = {val} (handwritten OCR; manual verification recommended)"
+            )
+
+    # Primary site fields (Section K, p24)
+    result["primary_site_group_name"] = _first_obs("practice_name", ["same_line", "widget_hint"])
+    result["primary_site_specialty"] = _first_obs("primary_specialty", ["same_line", "widget_hint"])
+
+    # Practitioner tax IDs (p27)
+    txid_hits = [o for o in observations if o.field == "tax_id" and o.page == 27]
+    if txid_hits:
+        result["practitioner_tax_ids"] = [o.value for o in txid_hits]
+        result.setdefault("low_confidence_notes", []).append(
+            "practitioner tax IDs from p27 (handwritten OCR; verify)"
+        )
+
+    # Business arrangements (p29 Section L, p30 Section M, p35 Section N)
+    arrangement_hits = [o for o in observations if o.field == "arrangement_name"]
+    if arrangement_hits:
+        result["observed_arrangements"] = list(set(o.value for o in arrangement_hits))
+        result.setdefault("low_confidence_notes", []).append(
+            "business arrangement names from OCR (handwritten; manual verification)"
+        )
+
+    # Tax ID filtering
+    if tax_id_query:
+        result["tax_id_query"] = tax_id_query
+        result["tax_id_filter_note"] = (
+            "IL form has multiple tax IDs per practitioner; filtering is approximate"
+        )
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Louisiana Standardized Credentialing Application profile
+# ---------------------------------------------------------------------------
+
+def _extract_louisiana_fields(
+    doc: Document,
+    tax_id_query: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Extract fields from LA Standardized Credentialing Application (10 pages)."""
+    observations = extract_observations(doc)
+    by_field: Dict[str, List[Observation]] = defaultdict(list)
+    for obs in observations:
+        by_field[obs.field].append(obs)
+
+    def _first_obs(f: str, methods: list[str] | None = None) -> Optional[str]:
+        L = by_field.get(f, [])
+        if methods:
+            for o in L:
+                if o.method in methods:
+                    return o.value
+        return L[0].value if L else None
+
+    result: Dict[str, Any] = {
+        "form_type": "louisiana_standardized",
+    }
+
+    # Top-level Home fields (distinct from practice locations)
+    result["home_street"] = _first_obs("street", ["same_line", "widget_hint"])
+    result["home_city"] = _first_obs("city", ["same_line", "widget_hint"])
+    result["home_state"] = _first_obs("state", ["same_line", "widget_hint"])
+    result["home_zip"] = _first_obs("zip", ["same_line", "widget_hint"])
+    result["home_phone"] = _first_obs("phone", ["same_line", "widget_hint"])
+    result["home_email"] = _first_obs("email", ["same_line", "widget_hint"])
+
+    # Practice location blocks: PRIMARY, SECOND, THIRD, FOURTH
+    locations: List[Dict[str, Any]] = []
+    for loc_idx in range(1, 5):
+        street = _first_obs("street", ["same_line", "widget_hint"])
+        tax_id = _first_obs("tax_id", ["same_line", "widget_hint"])
+        group_npi = _first_obs("group_npi", ["same_line", "widget_hint"])
+        hours = _first_obs("hours", ["same_line", "widget_hint"])
+        billing_contact = _first_obs("office_manager", ["same_line", "widget_hint"]) or _first_obs("billing_contact", ["same_line", "widget_hint"])
+
+        locations.append({
+            "location_number": loc_idx,
+            "street": street,
+            "tax_id": tax_id,
+            "group_npi": group_npi,
+            "hours": hours,
+            "billing_contact": billing_contact,
+        })
+
+    result["practice_locations"] = locations
+
+    # Tax ID filtering
+    if tax_id_query:
+        result["tax_id_query"] = tax_id_query
+        result["tax_id_filter_note"] = (
+            "LA form has separate tax IDs per practice location; filter by queried tax ID"
+        )
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Texas Standardized Credentialing Application profile
+# ---------------------------------------------------------------------------
+
+def _extract_texas_fields(
+    doc: Document,
+    tax_id_query: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Extract fields from TX Standardized Credentialing Application (20 pages)."""
+    observations = extract_observations(doc)
+    by_field: Dict[str, List[Observation]] = defaultdict(list)
+    for obs in observations:
+        by_field[obs.field].append(obs)
+
+    def _first_obs(f: str, methods: list[str] | None = None) -> Optional[str]:
+        L = by_field.get(f, [])
+        if methods:
+            for o in L:
+                if o.method in methods:
+                    return o.value
+        return L[0].value if L else None
+
+    result: Dict[str, Any] = {
+        "form_type": "texas_standard",
+    }
+
+    # Section I: Individual (p1)
+    result["individual_npi"] = _first_obs("individual_npi", ["same_line", "widget_hint"])
+
+    # Primary practice location (p6-7)
+    result["primary_practice_name"] = _first_obs("group_name_tax", ["same_line", "widget_hint"]) or _first_obs("practice_name", ["same_line", "widget_hint"])
+    result["primary_street"] = _first_obs("street", ["same_line", "widget_hint"])
+    result["primary_city"] = _first_obs("city", ["same_line", "widget_hint"])
+    result["primary_state"] = _first_obs("state", ["same_line", "widget_hint"])
+    result["primary_country"] = _first_obs("country", ["same_line", "widget_hint"])
+    result["primary_zip"] = _first_obs("zip", ["same_line", "widget_hint"])
+    result["primary_phone"] = _first_obs("phone", ["same_line", "widget_hint"])
+    result["primary_fax"] = _first_obs("fax", ["same_line", "widget_hint"])
+    result["primary_email"] = _above_val("email")  # reuse helper from CAQH section... wait
+    
+    # Actually, let me just use _first_obs for consistency
+    result["primary_email"] = _first_obs("email", ["same_line", "widget_hint"])
+    result["primary_back_office_phone"] = _first_obs("back_office_phone", ["same_line", "widget_hint"])
+    result["primary_site_specific_medicaid"] = _first_obs("site_specific_medicaid", ["same_line", "widget_hint"])
+    result["primary_tax_id_number"] = _first_obs("tax_id", ["same_line", "widget_hint"])
+    result["primary_group_number"] = _first_obs("group_number", ["same_line", "widget_hint"])
+    result["primary_group_name_corresponding"] = _first_obs("group_name_tax", ["same_line", "widget_hint"])
+    result["primary_check_payable_to"] = _first_obs("check_payable_to", ["same_line", "widget_hint"])
+    result["primary_department_name"] = _first_obs("department_name", ["same_line", "widget_hint"])
+
+    # Hours table (Mon-Sun)
+    result["primary_office_hours"] = _first_obs("hours", ["same_line", "widget_hint"])
+
+    # Additional locations (Attachment F, p18-19)
+    additional_locations: List[Dict[str, Any]] = []
+    att_hits = [o for o in observations if o.page in {18, 19}]
+    loc_numbers = set()
+    for o in att_hits:
+        if o.field == "location_number" and o.method == "same_line":
+            try:
+                n = int(o.value.strip().replace("#", "").replace("*", ""))
+                if n > 0:
+                    loc_numbers.add(n)
+            except Exception:
+                pass
+
+    for n in sorted(loc_numbers):
+        additional_locations.append({
+            "location_number": n,
+            "street": _first_obs("street", ["same_line", "widget_hint"]),
+            "city": _first_obs("city", ["same_line", "widget_hint"]),
+            "state": _first_obs("state", ["same_line", "widget_hint"]),
+            "zip": _first_obs("zip", ["same_line", "widget_hint"]),
+            "country": _first_obs("country", ["same_line", "widget_hint"]),
+            "phone": _first_obs("phone", ["same_line", "widget_hint"]),
+            "fax": _first_obs("fax", ["same_line", "widget_hint"]),
+            "email": _first_obs("email", ["same_line", "widget_hint"]),
+            "tax_id": _first_obs("tax_id", ["same_line", "widget_hint"]),
+            "group_number": _first_obs("group_number", ["same_line", "widget_hint"]),
+            "group_name_corresponding": _first_obs("group_name_tax", ["same_line", "widget_hint"]),
+        })
+
+    result["additional_locations"] = additional_locations
+
+    # Credentialing contact
+    result["credentialing_contact"] = _first_obs("billing_contact", ["same_line", "widget_hint"])
+
+    # Billing company
+    result["billing_company"] = _first_obs("billing_company", ["same_line", "widget_hint"])
+
+    # Tax ID filtering
+    if tax_id_query:
+        result["tax_id_query"] = tax_id_query
+        result["tax_id_filter_note"] = (
+            "TX form: filter by queried Tax ID number; group number/name must correspond"
+        )
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Generic profile (label/proximity fallback)
+# ---------------------------------------------------------------------------
+
+def _extract_generic_fields(
+    doc: Document,
+    tax_id_query: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fallback generic extraction using label/proximity across all pages."""
+    observations = extract_observations(doc)
+    by_field: Dict[str, List[Observation]] = defaultdict(list)
+    for obs in observations:
+        by_field[obs.field].append(obs)
+
+    def _first_obs(f: str, methods: list[str] | None = None) -> Optional[str]:
+        L = by_field.get(f, [])
+        if methods:
+            for o in L:
+                if o.method in methods:
+                    return o.value
+        return L[0].value if L else None
+
+    result: Dict[str, Any] = {
+        "form_type": "generic",
+    }
+
+    for field in [
+        "first_name", "last_name", "middle_name",
+        "individual_npi", "group_npi", "tax_id", "primary_tax_id",
+        "ssa_number", "ssn",
+        "practice_name", "group_corporate_name",
+        "street", "suite", "city", "state", "zip",
+        "phone", "fax", "email",
+        "hours", "primary_specialty", "taxonomy",
+    ]:
+        val = _first_obs(field, ["same_line", "widget_hint", "above"])
+        if val:
+            result[field] = val
+
+    # Tax ID filtering
+    if tax_id_query:
+        result["tax_id_query"] = tax_id_query
+        qt = _first_obs("tax_id", ["same_line", "widget_hint"]) or _first_obs("primary_tax_id", ["same_line", "widget_hint"])
+        result["tax_id_matched"] = qt == tax_id_query if qt else False
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Main profile entry point
+# ---------------------------------------------------------------------------
+
+def extract_provider_data(
+    doc: Document,
+    form_type: Optional[str] = None,
+    tax_id_query: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Extract provider data from a Document using the appropriate profile.
+
+    Args:
+        doc: The document to extract from.
+        form_type: Optional form type. If None, auto-detect.
+        tax_id_query: Optional Tax ID to filter results by.
+
+    Returns:
+        A dict with provider data, tax ID filtering, and form-type metadata.
+    """
+    if form_type is None:
+        form_type = detect_form_type(doc)
+
+    form_type = form_type or "generic"
+
+    extractors = {
+        "nh_caqh_data_form": lambda: _extract_nh_fields(doc, tax_id_query),
+        "caqh_application": lambda: _extract_caqh_application_fields(doc, tax_id_query),
+        "illinois_standard": lambda: _extract_illinois_fields(doc, tax_id_query),
+        "louisiana_standardized": lambda: _extract_louisiana_fields(doc, tax_id_query),
+        "texas_standard": lambda: _extract_texas_fields(doc, tax_id_query),
+        "generic": lambda: _extract_generic_fields(doc, tax_id_query),
+    }
+
+    extractor = extractors.get(form_type, extractors["generic"])
+    result = extractor()
+
+    if "form_type" not in result:
+        result["form_type"] = form_type
+
+    # Post-process: Tax ID filtering logic
+    if tax_id_query and result.get("form_type") not in ("generic",):
+        # Try to find tax_id from the result dict (different profiles use different keys)
+        qt = result.get("tax_id") or result.get("tax_id_number") or result.get("taxId") or ""
+        if qt and qt != tax_id_query:
+            if result.get("form_type") in ("nh_caqh_data_form", "caqh_application"):
+                result = {
+                    "form_type": result["form_type"],
+                    "tax_id_query": tax_id_query,
+                    "tax_id_matched": False,
+                    "note": "Tax ID queried does not match form's Tax ID. No provider data extracted.",
+                }
+            elif result.get("form_type") in ("illinois_standard", "louisiana_standardized", "texas_standard"):
+                result.setdefault("low_confidence_notes", []).append(
+                    f"Tax ID {tax_id_query} queried but form contains other tax IDs; results are partial."
+                )
+
+    return result

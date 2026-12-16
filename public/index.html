@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Provider OCR Tool</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1><span class="logo">Provider</span> OCR Tool</h1>
+      <p class="subtitle">Local label/layout-aware provider data extraction for credentialing forms</p>
+    </header>
+
+    <main>
+      <section class="upload-area" id="uploadSection">
+        <h2>Upload Form</h2>
+        <p>Select one or more provider credentialing forms (PDF, DOCX, or images)</p>
+        <input type="file" id="fileInput" multiple accept=".pdf,.docx,.jpg,.png,.tiff">
+        <p class="hint">or drag & drop files here</p>
+
+        <div class="form-type-chooser" id="formTypeSection" style="display:none;">
+          <label for="formType">Form Type</label>
+          <select id="formTypeSelect">
+            <option value="auto">Auto-detect</option>
+            <option value="caqh_application">CAQH Provider Application</option>
+            <option value="nh_caqh_data_form">NH CAQH Provider Data Form</option>
+            <option value="illinois_standard">Illinois Standard Form</option>
+            <option value="louisiana_standardized">Louisiana Standardized Credentialing Application</option>
+            <option value="texas_standard">Texas Standardized Credentialing Application</option>
+            <option value="generic">Generic / Fallback</option>
+          </select>
+        </div>
+
+        <div class="api-params" id="apiParamsSection" style="display:none;">
+          <label for="taxId">Tax ID (optional)</label>
+          <input type="text" id="taxIdInput" placeholder="e.g. 74-1234567">
+        </div>
+      </section>
+
+      <section class="results-area" id="resultsSection" style="display:none;">
+        <h2>Extraction Results</h2>
+
+        <div class="summary-card">
+          <h3>Provider Summary</h3>
+          <div class="provider-name" id="providerName">—</div>
+          <div class="provider-details" id="providerDetails">
+            <nobr id="npiDisplay">NPI: —</nobr>
+            <nobr id="caqhDisplay">CAQH ID: —</nobr>
+          </div>
+          <div class="tax-id-info" id="taxIdInfo">
+            Tax ID Query: <span id="taxIdQueryText">—</span> | 
+            Matched: <span id="taxIdMatched">—</span>
+          </div>
+        </div>
+
+        <div class="tax-profiles-card" id="taxProfilesCard">
+          <h3>Tax ID Profiles</h3>
+          <p class="subtle">Locations grouped by Tax ID</p>
+          <div class="tax-profiles-list" id="taxProfilesList">
+            —
+          </div>
+        </div>
+
+        <div class="low-confidence-card" id="lowConfidenceCard">
+          <h3>Low-Confidence OCR Notes</h3>
+          <p class="subtle">These values need manual verification</p>
+          <ul class="low-conf-list" id="lowConfidenceList">
+            —
+          </ul>
+        </div>
+
+        <div class="notes-card" id="notesCard">
+          <h3>Notes</h3>
+          <ul class="notes-list" id="notesList">
+            —
+          </ul>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

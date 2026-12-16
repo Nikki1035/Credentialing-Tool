@@ -90,6 +90,13 @@
           </div>
         </div>
 
+        <div class="card" id="sessionCard">
+          <h3>Extracted Providers (this session)</h3>
+          <div class="stats-line" id="statsLine">Providers: 0 | Locations: 0 | Tax IDs: 0</div>
+          <input type="text" id="sessionSearch" placeholder="Search by name, Tax ID, NPI, city, state…" class="search-input">
+          <div id="allResultsCards"><p class="subtle">No extractions yet this session. Click a card below after extracting to view its full details.</p></div>
+        </div>
+
         <div class="export-bar">
           <button type="button" class="choose-btn" id="downloadExcelBtn">Download Excel (.xlsx)</button>
           <button type="button" class="choose-btn secondary-btn" id="downloadCsvBtn">Download CSV (old format)</button>

@@ -259,9 +259,7 @@ def _clean_street(raw: str) -> str:
     has_digit = bool(re.search(r"\d", s))
     has_street_word = bool(_STREET_WORDS.search(s))
     if not (has_digit or has_street_word or "p.o." in s.lower() or "po box" in s.lower()):
-        # Allow a standalone building/street name only when it has 2+ words.
-        if len(s.split()) < 2:
-            return ""
+        return ""
     return s.strip(" ,;")
 
 
@@ -308,7 +306,8 @@ def _clean_specialty(raw: str) -> str:
     if re.search(r"\b(?:taxonomy|practitioners?|secondary\s+specialty|primary\s+specialty|specialty)\b", s, re.I):
         return ""
     if re.search(r"\b(?:accepting|existing|patients?|gender|limitations?|panel|open|closed|"
-                 r"hours|phone|fax|email|address|city|state|zip|county|yes|no)\b", s, re.I):
+                 r"hours|phone|fax|email|address|city|state|zip|county|yes|no|"
+                 r"male|female|only|physician\s*only)\b", s, re.I):
         return ""
     if _looks_like_caption(s):
         return ""

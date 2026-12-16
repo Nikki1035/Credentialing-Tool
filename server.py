@@ -115,33 +115,46 @@ def api_export_excel():
         return {"error": f"Excel export unavailable (openpyxl missing): {e}"}, 500
 
     payload = request.get_json(silent=True) or {}
-    # Support {results:[...]} multi-file shape
+    # Support single result or {results:[...]} multi-file shape
     if isinstance(payload.get("results"), list) and payload["results"]:
-        payload = payload["results"][0]
-    provider = payload.get("provider") or {}
+        payloads = payload["results"]
+    else:
+        payloads = [payload]
+    provider = payloads[0].get("provider") or {}
 
     wb = Workbook()
     # --- Sheet 1: Provider ---
     ws = wb.active
     ws.title = "Provider"
-    ws.append(["Field", "Value"])
-    for c in ws[1]:
-        c.font = Font(bold=True)
-    meta = {
-        "fileName": payload.get("fileName", ""),
-        "formType.key": (payload.get("formType") or {}).get("key", ""),
-        "formType.confidence": (payload.get("formType") or {}).get("confidence", ""),
-        "formType.inputMode": (payload.get("formType") or {}).get("inputMode", ""),
-        "taxIdQuery": payload.get("taxIdQuery") or "",
-        "queryMatched": payload.get("queryMatched", ""),
-        "taxIdsFound": ", ".join(payload.get("taxIdsFound") or []),
-    }
-    for k, v in meta.items():
-        ws.append([k, v])
-    for k, v in sorted(_flatten(provider).items()):
-        ws.append([k, v])
-    ws.column_dimensions["A"].width = 42
-    ws.column_dimensions["B"].width = 70
+    if len(payloads) == 1:
+        ws.append(["Field", "Value"])
+        for c in ws[1]:
+            c.font = Font(bold=True)
+        meta = {
+            "fileName": payloads[0].get("fileName", ""),
+            "formType.key": (payloads[0].get("formType") or {}).get("key", ""),
+            "formType.confidence": (payloads[0].get("formType") or {}).get("confidence", ""),
+            "formType.inputMode": (payloads[0].get("formType") or {}).get("inputMode", ""),
+            "taxIdQuery": payloads[0].get("taxIdQuery") or "",
+            "queryMatched": payloads[0].get("queryMatched", ""),
+            "taxIdsFound": ", ".join(payloads[0].get("taxIdsFound") or []),
+        }
+        for k, v in meta.items():
+            ws.append([k, v])
+        for k, v in sorted(_flatten(provider).items()):
+            ws.append([k, v])
+        ws.column_dimensions["A"].width = 42
+        ws.column_dimensions["B"].width = 70
+    else:
+        flats = [_flatten(p.get("provider") or {}) for p in payloads]
+        cols = sorted({k for f in flats for k in f.keys()})
+        ws.append(["#", "fileName"] + cols)
+        for c in ws[1]:
+            c.font = Font(bold=True)
+        for i, (pl, f) in enumerate(zip(payloads, flats), start=1):
+            ws.append([i, pl.get("fileName", "")] + [f.get(c, "") for c in cols])
+        ws.column_dimensions["A"].width = 6
+        ws.column_dimensions["B"].width = 30
     for row in ws.iter_rows(min_row=2):
         for c in row:
             c.alignment = Alignment(vertical="top", wrap_text=True)
@@ -154,13 +167,12 @@ def api_export_excel():
     ws2.append(headers)
     for c in ws2[1]:
         c.font = Font(bold=True)
-    _fn = provider.get("first_name") or (payload.get("provider") or {}).get("first_name", "")
-    _ln = provider.get("last_name") or ""
-    _aka = provider.get("aka") or provider.get("alias_name") or ""
-    _npi = provider.get("individual_npi") or provider.get("npi") or ""
-    def _loc_row(tax_id, role, loc, pages="", conf=""):
+    def _loc_row(prov, tax_id, role, loc, pages="", conf=""):
         return [
-            _fn, _ln, _aka, _npi, tax_id or "", loc.get("street", "") or "",
+            prov.get("first_name") or "", prov.get("last_name") or "",
+            prov.get("aka") or prov.get("alias_name") or "",
+            prov.get("individual_npi") or prov.get("npi") or "",
+            tax_id or "", loc.get("street", "") or "",
             loc.get("city", "") or "", loc.get("state", "") or "",
             loc.get("zip") or loc.get("zip_code", "") or "", loc.get("phone", "") or "",
             loc.get("fax", "") or "", loc.get("hours", "") or "",
@@ -170,20 +182,27 @@ def api_export_excel():
             role or "", ", ".join(str(p) for p in (pages or [])), conf,
         ]
     rows = []
-    for tp in payload.get("taxProfiles") or []:
-        for loc in tp.get("locations") or []:
-            rows.append(_loc_row(tp.get("taxId") or loc.get("tax_id") or "",
-                                 loc.get("role", ""), loc, loc.get("pages") or [], loc.get("confidence", "")))
-    if not rows:
-        # Fall back to provider primary/secondary/covering locations
-        if provider.get("primary_location"):
-            rows.append(_loc_row(provider.get("tax_id", ""), "primary", provider["primary_location"]))
-        for i, loc in enumerate(provider.get("secondary_locations") or []):
-            rows.append(_loc_row(provider.get("tax_id", ""), f"secondary_{i+1}", loc))
-        if not (provider.get("secondary_locations") or []) and provider.get("secondary_location"):
-            rows.append(_loc_row(provider.get("tax_id", ""), "secondary", provider["secondary_location"]))
-        for loc in provider.get("covering_locations") or []:
-            rows.append(_loc_row(provider.get("tax_id", ""), f"covering_{loc.get('location_number','')}", loc))
+    for pl in payloads:
+        prov = pl.get("provider") or {}
+        pl_rows = []
+        for tp in pl.get("taxProfiles") or []:
+            for loc in tp.get("locations") or []:
+                pl_rows.append(_loc_row(prov, tp.get("taxId") or loc.get("tax_id") or "",
+                                        loc.get("role", ""), loc, loc.get("pages") or [], loc.get("confidence", "")))
+        if not pl_rows:
+            def _has_val(loc):
+                return bool(loc) and any(v not in (None, "") for v in loc.values())
+            if _has_val(prov.get("primary_location")):
+                pl_rows.append(_loc_row(prov, prov.get("tax_id", ""), "primary", prov["primary_location"]))
+            for i, loc in enumerate(prov.get("secondary_locations") or []):
+                if _has_val(loc):
+                    pl_rows.append(_loc_row(prov, prov.get("tax_id", ""), f"secondary_{i+1}", loc))
+            if not (prov.get("secondary_locations") or []) and _has_val(prov.get("secondary_location")):
+                pl_rows.append(_loc_row(prov, prov.get("tax_id", ""), "secondary", prov["secondary_location"]))
+            for loc in prov.get("covering_locations") or []:
+                if _has_val(loc):
+                    pl_rows.append(_loc_row(prov, prov.get("tax_id", ""), f"covering_{loc.get('location_number','')}", loc))
+        rows.extend(pl_rows)
     for r in rows:
         ws2.append(r)
     for col in ws2.columns:
@@ -273,6 +292,7 @@ def api_extract() -> dict:
                     "individual_npi", "group_npi", "npi", "npi_1",
                     # Specialties
                     "primary_specialty", "secondary_specialty", "specialty",
+                    "board_name", "board_expiration_date",
                     # License
                     "license_number", "license_state", "license_expiration_date",
                     # Demographics
@@ -304,6 +324,14 @@ def api_extract() -> dict:
                 ]:
                     if key in result:
                         provider_info[key] = result[key]
+                # Map profile-specific location keys to the common output shape
+                if "primary_location" not in provider_info and result.get("primary_practice_location"):
+                    provider_info["primary_location"] = result["primary_practice_location"]
+                if not provider_info.get("secondary_locations") and result.get("supplemental_locations"):
+                    provider_info["secondary_locations"] = [
+                        loc for loc in result["supplemental_locations"]
+                        if any(v for v in loc.values() if v not in (None, ""))
+                    ]
                 # If provider_name not set, build from first/last name
                 if "provider_name" not in provider_info:
                     fn = result.get("first_name", "")

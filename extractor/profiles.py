@@ -71,20 +71,26 @@ def detect_form_type(doc: Document) -> dict:
 
 
 def _detect_input_mode(doc: Document) -> str:
-    """Detect if document is text-based, handwritten, or mixed."""
+    """Detect if document is text-based, scanned text, handwritten, or mixed.
+
+    Heuristic: OCR token confidence is high (~90) for typed scans and low
+    (~50) for handwriting, which cleanly separates the two OCR-only cases.
+    """
     total_pages = len(doc.pages)
     native_text_pages = sum(1 for p in doc.pages if p.has_native_text)
     ocr_pages = len(doc.ocr_pages)
     mixed_pages = sum(1 for p in doc.pages if p.has_native_text and p.ocr_used)
-    
+    ocr_confs = [t.conf for pg in doc.pages for t in pg.tokens if t.source.startswith("ocr")]
+    avg_ocr_conf = (sum(ocr_confs) / len(ocr_confs)) if ocr_confs else None
+
     if native_text_pages == total_pages and ocr_pages == 0:
         return "text"
-    elif native_text_pages == 0 and ocr_pages > 0:
-        return "handwritten"
-    elif mixed_pages > 0:
+    if mixed_pages > 0 or (native_text_pages > 0 and ocr_pages > 0):
         return "mixed"
-    elif native_text_pages > 0 and ocr_pages > 0:
-        return "mixed"
+    if native_text_pages == 0 and ocr_pages > 0:
+        if avg_ocr_conf is not None and avg_ocr_conf < 70:
+            return "handwritten"
+        return "text_scanned"
     return "text"
 
 
@@ -113,6 +119,14 @@ def _extract_nh_fields(doc: Document, tax_id_query: Optional[str] = None) -> Dic
         if not L:
             return None
         return max(L, key=lambda o: o.confidence).value
+
+    def best_by_method(f: str) -> Optional[str]:
+        """Prefer same_line/widget, then below, then above (NH values sit below captions)."""
+        rank = {"same_line": 0, "widget_hint": 0, "below": 1, "above": 2}
+        L = by_field.get(f, [])
+        if not L:
+            return None
+        return min(L, key=lambda o: (rank.get(o.method, 3), -o.confidence)).value
 
     # --- Core person-identity fields ---
     provider_name = best_obs("first_name") + " " + _first_obs("last_name", ["same_line", "widget_hint"])
@@ -158,13 +172,23 @@ def _extract_nh_fields(doc: Document, tax_id_query: Optional[str] = None) -> Dic
     office_manager = _first_obs("office_manager", ["same_line", "widget_hint"])
     billing_contact = _first_obs("billing_contact", ["same_line", "widget_hint"])
     
-    # Board/Credentials
-    board_name = _first_obs("board_name", ["same_line", "widget_hint"])
-    board_expiration = _first_obs("board_expiration_date", ["same_line", "widget_hint"])
-    primary_specialty = _first_obs("primary_specialty", ["same_line", "widget_hint"])
-    secondary_specialty = _first_obs("secondary_specialty", ["same_line", "widget_hint"])
-    specialty = _first_obs("specialty", ["same_line", "widget_hint"])
-    taxonomy = _first_obs("taxonomy", ["same_line", "widget_hint"])
+    # Board/Credentials (values sit BELOW captions on the NH form)
+    board_name = best_by_method("board_name")
+    board_expiration = best_by_method("board_expiration_date")
+    if not board_expiration:
+        # "Expiration Date:" after the board name is labelled license_expiration_date
+        # by the generic patterns; take the closest such date below the board value.
+        _bobs = [o for o in by_field.get("board_name", []) if o.method == "below"] or by_field.get("board_name", [])
+        if _bobs:
+            _b = min(_bobs, key=lambda o: (0 if o.method == "below" else 1, -o.confidence))
+            _cands = [o for o in by_field.get("license_expiration_date", [])
+                      if o.page == _b.page and o.y0 >= _b.y0 - 5]
+            if _cands:
+                board_expiration = min(_cands, key=lambda o: o.y0).value
+    primary_specialty = best_by_method("primary_specialty")
+    secondary_specialty = best_by_method("secondary_specialty")
+    specialty = best_by_method("specialty")
+    taxonomy = best_by_method("taxonomy")
     
     # Contact
     email = _first_obs("email", ["same_line", "widget_hint"])
@@ -477,6 +501,23 @@ def _extract_caqh_application_fields(
                 return o.value
         return None
 
+    def _above_val_pg(f: str, pages) -> Optional[str]:
+        """First 'above' (or widget-sourced) value for f restricted to given pages.
+
+        Keeps Section 4 practice-location fields from picking up page-1
+        home-address/caption junk when the practice pages are blank.
+        """
+        L = [o for o in by_field.get(f, []) if o.page in pages]
+        for o in L:
+            if o.method == "above" and o.source == "widget":
+                return o.value
+        for o in L:
+            # Printed form text (src=text) above a caption is usually a
+            # neighbouring column's caption, not an entered value.
+            if o.method == "above" and o.source != "text":
+                return o.value
+        return None
+
     # --- Person name (comb-above) ---
     # From the half-filled form analysis (CAQH half-filled.pdf):
     # First=Arthur, Last=Vance, Middle=Pendelton
@@ -540,27 +581,29 @@ def _extract_caqh_application_fields(
     degree = _above_val("degree")
     gender = _above_val("gender")
     
-    # --- Section 1: Personal Information ---
-    home_street = _above_val("street")
-    home_suite = _above_val("suite")
-    home_city = _above_val("city")
-    home_state = _above_val("state")
-    home_zip = _above_val("zip")
-    home_county = _above_val("county")
-    home_phone = _above_val("phone")
-    home_fax = _above_val("fax")
-    home_email = _above_val("email")
-    home_hours = _above_val("hours")
-    
-    # --- Section 2: Education and Training ---
-    undergrad_school = _above_val("street")  # reused field for school name
-    degree = _above_val("degree")
-    country_code = _above_val("country")
-    undergrad_city = _above_val("city")
-    undergrad_state = _above_val("state")
-    undergrad_zip = _above_val("zip")
-    undergrad_phone = _above_val("phone")
-    undergrad_fax = _above_val("fax")
+    # --- Section 1: Personal Information (page 1 only) ---
+    _p1 = {1}
+    home_street = _above_val_pg("street", _p1)
+    home_suite = _above_val_pg("suite", _p1)
+    home_city = _above_val_pg("city", _p1)
+    home_state = _above_val_pg("state", _p1)
+    home_zip = _above_val_pg("zip", _p1)
+    home_county = _above_val_pg("county", _p1)
+    home_phone = _above_val_pg("phone", _p1)
+    home_fax = _above_val_pg("fax", _p1)
+    home_email = _above_val_pg("email", _p1)
+    home_hours = _above_val_pg("hours", _p1)
+
+    # --- Section 2: Education and Training (pages 3-4) ---
+    _p34 = {3, 4}
+    undergrad_school = _above_val_pg("street", _p34)
+    undergrad_city = _above_val_pg("city", _p34)
+    undergrad_state = _above_val_pg("state", _p34)
+    undergrad_zip = _above_val_pg("zip", _p34)
+    undergrad_phone = _above_val_pg("phone", _p34)
+    undergrad_fax = _above_val_pg("fax", _p34)
+    degree = _above_val_pg("degree", _p34) or _above_val("degree")
+    country_code = _above_val_pg("country", _p34)
     
     # --- Section 3: Specialty ---
     primary_specialty = _above_val("primary_specialty")
@@ -570,30 +613,31 @@ def _extract_caqh_application_fields(
     board_name = _above_val("board_name")
     board_expiration_date = _above_val("board_expiration_date")
     
-    # --- Section 4: Primary Practice Location (p7-10) + Supplemental (p25-29) ---
-    prim_practice_name = _above_val("practice_name")
-    prim_group_corporate_name = _above_val("group_corporate_name")
-    prim_group_name_tax = _above_val("group_name_tax")
-    prim_group_number = _above_val("group_number")
-    prim_group_number_corresponding = _above_val("group_number_corresponding")
-    prim_billing_company = _above_val("billing_company")
-    prim_department_name = _above_val("department_name")
-    prim_check_payable_to = _above_val("check_payable_to")
-    prim_building_name = _above_val("building_name")
-    prim_office_manager = _above_val("office_manager")
-    prim_billing_contact = _above_val("billing_contact")
-    prim_street = _above_val("street")
-    prim_suite = _above_val("suite")
-    prim_city = _above_val("city")
-    prim_state = _above_val("state")
-    prim_zip = _above_val("zip")
-    prim_county = _above_val("county")
-    prim_phone = _above_val("phone")
-    prim_fax = _above_val("fax")
-    prim_email = _above_val("email")
-    prim_hours = _above_val("hours")
-    prim_back_office_phone = _above_val("back_office_phone")
-    prim_site_specific_medicaid = _above_val("site_specific_medicaid")
+    # --- Section 4: Primary Practice Location (p7-10 only) ---
+    _sec4 = {7, 8, 9, 10}
+    prim_practice_name = _above_val_pg("practice_name", _sec4)
+    prim_group_corporate_name = _above_val_pg("group_corporate_name", _sec4)
+    prim_group_name_tax = _above_val_pg("group_name_tax", _sec4)
+    prim_group_number = _above_val_pg("group_number", _sec4)
+    prim_group_number_corresponding = _above_val_pg("group_number_corresponding", _sec4)
+    prim_billing_company = _above_val_pg("billing_company", _sec4)
+    prim_department_name = _above_val_pg("department_name", _sec4)
+    prim_check_payable_to = _above_val_pg("check_payable_to", _sec4)
+    prim_building_name = _above_val_pg("building_name", _sec4)
+    prim_office_manager = _above_val_pg("office_manager", _sec4)
+    prim_billing_contact = _above_val_pg("billing_contact", _sec4)
+    prim_street = _above_val_pg("street", _sec4)
+    prim_suite = _above_val_pg("suite", _sec4)
+    prim_city = _above_val_pg("city", _sec4)
+    prim_state = _above_val_pg("state", _sec4)
+    prim_zip = _above_val_pg("zip", _sec4)
+    prim_county = _above_val_pg("county", _sec4)
+    prim_phone = _above_val_pg("phone", _sec4)
+    prim_fax = _above_val_pg("fax", _sec4)
+    prim_email = _above_val_pg("email", _sec4)
+    prim_hours = _above_val_pg("hours", _sec4)
+    prim_back_office_phone = _above_val_pg("back_office_phone", _sec4)
+    prim_site_specific_medicaid = _above_val_pg("site_specific_medicaid", _sec4)
 
     # Supplemental LOCATION # pages (p25-29, 5-page bundle)
     supplemental_locations: List[Dict[str, Any]] = []
@@ -607,16 +651,17 @@ def _extract_caqh_application_fields(
         except Exception:
             pass
 
+    _supp_pages = {25, 26, 27, 28, 29}
     for n in sorted(loc_numbers):
-        loc_street = _above_val("street")
-        loc_suite = _above_val("suite")
-        loc_city = _above_val("city")
-        loc_state = _above_val("state")
-        loc_zip = _above_val("zip")
-        loc_phone = _above_val("phone")
-        loc_fax = _above_val("fax")
-        loc_group_npi = _above_val("group_npi")
-        loc_hours = _above_val("hours")
+        loc_street = _above_val_pg("street", _supp_pages)
+        loc_suite = _above_val_pg("suite", _supp_pages)
+        loc_city = _above_val_pg("city", _supp_pages)
+        loc_state = _above_val_pg("state", _supp_pages)
+        loc_zip = _above_val_pg("zip", _supp_pages)
+        loc_phone = _above_val_pg("phone", _supp_pages)
+        loc_fax = _above_val_pg("fax", _supp_pages)
+        loc_group_npi = _above_val_pg("group_npi", _supp_pages)
+        loc_hours = _above_val_pg("hours", _supp_pages)
 
         supplemental_locations.append({
             "location_number": n,

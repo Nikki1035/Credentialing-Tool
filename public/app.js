@@ -36,6 +36,67 @@ document.addEventListener('DOMContentLoaded', function() {
   }
 
   let lastResult = null;
+  let allResults = [];
+
+  const allResultsCards = document.getElementById('allResultsCards');
+  const statsLine = document.getElementById('statsLine');
+  const sessionSearch = document.getElementById('sessionSearch');
+
+  function resultLocationCount(r) {
+    let n = 0;
+    (r.taxProfiles || []).forEach(tp => { n += (tp.locations || []).length; });
+    if (!n) {
+      const p = r.provider || {};
+      n = (p.primary_location ? 1 : 0) + (p.secondary_locations || []).length +
+          (!((p.secondary_locations||[]).length) && p.secondary_location ? 1 : 0) +
+          (p.covering_locations || []).length;
+    }
+    return n;
+  }
+
+  function renderSessionCards(filter) {
+    if (!allResultsCards) return;
+    const q = (filter || '').trim().toLowerCase();
+    allResultsCards.innerHTML = '';
+    if (!allResults.length) {
+      allResultsCards.innerHTML = '<p class="subtle">No extractions yet this session.</p>';
+    }
+    let shown = 0;
+    allResults.forEach((r, idx) => {
+      const p = r.provider || {};
+      const hay = JSON.stringify(r).toLowerCase();
+      if (q && !hay.includes(q)) return;
+      shown++;
+      const div = document.createElement('div');
+      div.className = 'session-card-item' + (r === lastResult ? ' active' : '');
+      const title = document.createElement('strong');
+      title.textContent = p.name || p.provider_name || p.full_name || 'Unknown';
+      div.appendChild(title);
+      div.appendChild(document.createTextNode(
+        ' | NPI: ' + (p.individual_npi || p.npi || '—') +
+        ' | Tax ID: ' + (p.tax_id || r.taxIdQuery || '—') +
+        ' | Locations: ' + resultLocationCount(r) +
+        ' | ' + ((r.formType || {}).inputMode || '') +
+        ' | ' + (r.fileName || '')));
+      div.addEventListener('click', () => updateFromResult(r));
+      allResultsCards.appendChild(div);
+    });
+    if (allResults.length && !shown) allResultsCards.innerHTML = '<p class="subtle">No providers match your search.</p>';
+    if (statsLine) {
+      const locs = allResults.reduce((s, r) => s + resultLocationCount(r), 0);
+      const taxIds = new Set();
+      allResults.forEach(r => (r.taxIdsFound || []).forEach(t => taxIds.add(t)));
+      statsLine.textContent = 'Providers: ' + allResults.length + ' | Locations: ' + locs + ' | Tax IDs: ' + taxIds.size +
+        (taxIds.size ? ' (' + Array.from(taxIds).join(', ') + ')' : '');
+    }
+  }
+
+  function addResultsToSession(list) {
+    (list || []).forEach(r => { if (r && !r.error) allResults.push(r); });
+    renderSessionCards(sessionSearch ? sessionSearch.value : '');
+  }
+
+  if (sessionSearch) sessionSearch.addEventListener('input', () => renderSessionCards(sessionSearch.value));
 
   const downloadExcelBtn = document.getElementById('downloadExcelBtn');
   const downloadCsvBtn = document.getElementById('downloadCsvBtn');
@@ -43,21 +104,24 @@ document.addEventListener('DOMContentLoaded', function() {
 
   // Old export format (Provider Data Manager.html): one row per location
   if (downloadCsvBtn) downloadCsvBtn.addEventListener('click', function() {
-    if (!lastResult) { alert('Extract a form first.'); return; }
-    const p = lastResult.provider || {};
+    if (!lastResult && !allResults.length) { alert('Extract a form first.'); return; }
     const q = v => '"' + String(v === null || v === undefined ? '' : v).replace(/"/g, '""') + '"';
     let csv = 'First Name,Last Name,AKA,NPI,Tax ID,Address,City,State,Zip,Phone,Fax,Office Hours\n';
-    const row = (taxId, loc) => [p.first_name||'', p.last_name||'', p.aka||p.alias_name||'',
-      p.individual_npi||p.npi||'', taxId||'', loc.street||'', loc.city||'', loc.state||'',
-      loc.zip||loc.zip_code||'', loc.phone||'', loc.fax||'', loc.hours||''].map(q).join(',') + '\n';
-    let n = 0;
-    (lastResult.taxProfiles || []).forEach(tp => (tp.locations || []).forEach(loc => { csv += row(tp.taxId, loc); n++; }));
-    if (!n) {
-      if (p.primary_location) { csv += row(p.tax_id, p.primary_location); }
-      (p.secondary_locations || []).forEach(loc => { csv += row(p.tax_id, loc); });
-      if (!(p.secondary_locations||[]).length && p.secondary_location) csv += row(p.tax_id, p.secondary_location);
-      (p.covering_locations || []).forEach(loc => { csv += row(p.tax_id, loc); });
-    }
+    const toExport = allResults.length ? allResults : [lastResult];
+    toExport.forEach(res => {
+      const p = res.provider || {};
+      const row = (taxId, loc) => [p.first_name||'', p.last_name||'', p.aka||p.alias_name||'',
+        p.individual_npi||p.npi||'', taxId||'', loc.street||'', loc.city||'', loc.state||'',
+        loc.zip||loc.zip_code||'', loc.phone||'', loc.fax||'', loc.hours||''].map(q).join(',') + '\n';
+      let n = 0;
+      (res.taxProfiles || []).forEach(tp => (tp.locations || []).forEach(loc => { csv += row(tp.taxId, loc); n++; }));
+      if (!n) {
+        if (p.primary_location) { csv += row(p.tax_id, p.primary_location); }
+        (p.secondary_locations || []).forEach(loc => { csv += row(p.tax_id, loc); });
+        if (!(p.secondary_locations||[]).length && p.secondary_location) csv += row(p.tax_id, p.secondary_location);
+        (p.covering_locations || []).forEach(loc => { csv += row(p.tax_id, loc); });
+      }
+    });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([csv], {type: 'text/csv'}));
     a.download = 'provider_data_export.csv'; a.click();
@@ -123,7 +187,8 @@ document.addEventListener('DOMContentLoaded', function() {
     });
     if (!count) {
       const p = result.provider || {};
-      if (p.primary_location) { locationsList.appendChild(locationCard('primary', p.primary_location)); count++; }
+      const hasVal = loc => loc && Object.values(loc).some(v => v !== null && v !== undefined && v !== '');
+      if (hasVal(p.primary_location)) { locationsList.appendChild(locationCard('primary', p.primary_location)); count++; }
       (p.secondary_locations || []).forEach((loc, i) => { locationsList.appendChild(locationCard('secondary ' + (i+1), loc)); count++; });
       if (p.secondary_location && !(p.secondary_locations || []).length) { locationsList.appendChild(locationCard('secondary', p.secondary_location)); count++; }
       (p.covering_locations || []).forEach((loc, i) => { locationsList.appendChild(locationCard('covering ' + (loc.location_number || (i+1)), loc)); count++; });
@@ -145,7 +210,7 @@ document.addEventListener('DOMContentLoaded', function() {
     fetch(API_BASE + '/api/export-excel', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(lastResult)
+      body: JSON.stringify(allResults.length > 1 ? {results: allResults} : lastResult)
     }).then(async r => {
       if (!r.ok) throw new Error('Excel export failed (HTTP ' + r.status + ')');
       const blob = await r.blob();
@@ -228,6 +293,8 @@ document.addEventListener('DOMContentLoaded', function() {
       });
     }
 
+    renderSessionCards(sessionSearch ? sessionSearch.value : '');
+
     const notes = result.notes || [];
     if (notes.length === 0) {
       notesList.textContent = '—';
@@ -272,12 +339,14 @@ document.addEventListener('DOMContentLoaded', function() {
       .then(result => {
         uploadSection.classList.remove('loading');
         setStatus('Done.');
-        // Multi-file response shape: {results:[...]} — show the first for now, note count
+        // Multi-file response shape: {results:[...]} — accumulate all in session list
         if (result.results && Array.isArray(result.results)) {
-          if (result.results.length > 1) setStatus('Done. Processed ' + result.results.length + ' files — showing first result.');
+          if (result.results.length > 1) setStatus('Done. Processed ' + result.results.length + ' files — showing first result, all are in the session list below.');
           updateFromResult(result.results[0] || {});
+          addResultsToSession(result.results);
         } else {
           updateFromResult(result);
+          addResultsToSession([result]);
         }
         showResults();
       })

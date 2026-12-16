@@ -1,5 +1,5 @@
 import sys, os, io, json
-sys.path.insert(0, r'F:\Projects\provider tool\Version 0.2\PROVIDER OCR TOOL')
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from server import app
 
 nh_pdf = r'F:\Projects\provider tool\Forms\CAQH filled.pdf'

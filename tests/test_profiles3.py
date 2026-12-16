@@ -1,5 +1,5 @@
 import sys, os, pickle
-sys.path.insert(0, r'F:\Projects\provider tool\provider_final_setup\forms\PROVIDER OCR TOOL')
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from extractor.profiles import extract_provider_data, detect_form_type
 
 T = os.path.join(os.environ["TEMP"], "doc_cache")

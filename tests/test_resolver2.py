@@ -1,5 +1,5 @@
 import sys, os, io, pickle
-sys.path.insert(0, r'F:\Projects\provider tool\provider_final_setup\forms\PROVIDER OCR TOOL')
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from extractor.resolver import resolve_provider
 from extractor.ingest import extract_pdf_pages
 

@@ -1,5 +1,5 @@
 import sys, os, io
-sys.path.insert(0, r'F:\Projects\provider tool\provider_final_setup\forms\PROVIDER OCR TOOL')
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from server import app
 
 caqh_pdf = r'F:\Projects\provider tool\Forms\caqh-provider-application half filled.pdf'

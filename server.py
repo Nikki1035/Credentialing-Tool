@@ -25,7 +25,7 @@ app = Flask(__name__)
 MAX_FILES = 10
 MAX_PAGES = 50
 MAX_TOTAL_BYTES = 50 * 1024 * 1024  # 50 MB
-UPLOAD_FOLDER = os.path.join(os.path.dirname(os.path.dirname(__file__)), "tmp_uploads")
+UPLOAD_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tmp_uploads")
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
 
@@ -294,7 +294,7 @@ def api_extract() -> dict:
 def serve_public(path: str) -> str:
     """Serve static files from the public directory."""
     public_dir = os.path.join(
-        os.path.dirname(os.path.dirname(__file__)), "public"
+        os.path.dirname(os.path.abspath(__file__)), "public"
     )
     # Security: prevent directory traversal
     if ".." in path or path.startswith("/"):
@@ -305,13 +305,24 @@ def serve_public(path: str) -> str:
     return send_from_directory(public_dir, path)
 
 
+def _public_dir() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "public")
+
+
 @app.route("/")
 def index() -> str:
     """Serve the main UI page."""
-    public_dir = os.path.join(
-        os.path.dirname(os.path.dirname(__file__)), "public"
-    )
-    return send_from_directory(public_dir, "index.html")
+    return send_from_directory(_public_dir(), "index.html")
+
+
+@app.route("/app.css")
+def serve_css() -> str:
+    return send_from_directory(_public_dir(), "app.css")
+
+
+@app.route("/app.js")
+def serve_js() -> str:
+    return send_from_directory(_public_dir(), "app.js")
 
 
 # ---------------------------------------------------------------------------

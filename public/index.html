@@ -14,11 +14,20 @@
     </header>
 
     <main>
+      <div class="server-warning" id="serverWarning" style="display:none;">
+        You opened this page as a file (file://). Uploads will be sent to
+        http://127.0.0.1:5000 — make sure the server is running
+        (python server.py), or open http://127.0.0.1:5000/ instead.
+      </div>
+
       <section class="upload-area" id="uploadSection">
         <h2>Upload Form</h2>
         <p>Select one or more provider credentialing forms (PDF, DOCX, or images)</p>
-        <input type="file" id="fileInput" multiple accept=".pdf,.docx,.jpg,.png,.tiff">
-        <p class="hint">or drag & drop files here</p>
+        <label class="choose-btn" for="fileInput">Choose File(s)</label>
+        <input type="file" id="fileInput" multiple accept=".pdf,.docx,.jpg,.jpeg,.png,.tiff,.tif">
+        <div class="selected-files" id="selectedFiles">No file selected</div>
+        <p class="hint">or drag & drop files here — extraction starts automatically after you pick a file</p>
+        <div class="status-text" id="statusText"></div>
 
         <div class="form-type-chooser" id="formTypeSection">
           <label for="formType">Form Type</label>

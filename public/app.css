@@ -82,9 +82,61 @@ h2 {
   background: var(--bg-light);
 }
 
-.upload-area input {
-  display: none;
+/* File input is visually hidden but triggered by the label button below.
+   NOTE: do NOT use ".upload-area input {display:none}" — that also hid the Tax ID box. */
+.upload-area input[type="file"] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
 }
+
+.choose-btn {
+  display: inline-block;
+  background: var(--accent);
+  color: #fff;
+  padding: 0.6rem 1.4rem;
+  border-radius: var(--radius);
+  font-weight: 600;
+  cursor: pointer;
+  margin: 0.75rem 0 0.5rem;
+}
+.choose-btn:hover { background: var(--accent-hover); }
+
+.selected-files {
+  font-size: 0.9rem;
+  color: var(--text-medium);
+  margin: 0.25rem 0 0.5rem;
+  word-break: break-all;
+}
+
+.status-text {
+  font-size: 0.9rem;
+  color: var(--accent);
+  min-height: 1.2rem;
+  margin-top: 0.5rem;
+}
+
+.server-warning {
+  background: #fff3cd;
+  border: 1px solid #ffeaa7;
+  border-radius: var(--radius);
+  padding: 0.75rem 1rem;
+  margin-bottom: 1rem;
+  font-size: 0.9rem;
+  color: #664d03;
+}
+
+.detection-card {
+  background: var(--bg-white);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1rem 1.25rem;
+  margin-bottom: 1rem;
+}
+.detection-grid { display: grid; gap: 0.35rem; font-size: 0.9rem; }
+.detection-label { color: var(--text-light); margin-right: 0.5rem; }
 
 .hint {
   margin-top: 0.5rem;

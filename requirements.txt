@@ -4,17 +4,13 @@
 pymupdf>=1.23.4  # PyMuPDF for PDF text/form widget extraction
 pytesseract>=0.3.10  # Tesseract OCR bridge
 pdf2image>=1.16.3  # PDF-to-image conversion for OCR
-python-docx>=1.4.0  # DOCX document processing
+python-docx>=1.2.0  # DOCX document processing
 
 # Web server
 Flask>=3.0.0  # Local API server (127.0.0.1:5000)
 
 # Image processing
 Pillow>=10.0.0  # Image loading, conversion, preprocessing
-
-# Data manipulation
-openpyxl>=3.1.0  # Optional: Excel output support
-json>=2.0.1  # Standard library (no install needed)
 
 # System dependencies (NOT pip installable)
 # - Tesseract OCR engine: https://github.com/UB-Mannheim/tesseract/wiki

@@ -358,6 +358,60 @@ FIELD_PATTERNS: dict[str, list[str]] = {
         r"\bSite\s*-?\s*Specific\s+Medicaid(?:Number)?" + _OPT,
         r"\bMedicaid\s+Number\s+at\s+Site" + _OPT,
     ],
+    "handicap_accessible": [
+        r"\bHandicap\s+Accessible" + _OPT,
+        r"\bWheelchair\s+Accessible" + _OPT,
+        r"\bADA\s+Accessible" + _OPT,
+        r"\bAccessible\s+to\s+Disabled" + _OPT,
+        r"\bDisability\s+Access" + _OPT,
+    ],
+    "accessibility_features": [
+        r"\bAccessibility\s+Features?" + _OPT,
+        r"\bHandicap\s+Features?" + _OPT,
+        r"\bAccessible\s+Features?" + _OPT,
+        r"\bADA\s+Features?" + _OPT,
+    ],
+    "parking_accessible": [
+        r"\bAccessible\s+Parking" + _OPT,
+        r"\bHandicap\s+Parking" + _OPT,
+        r"\bDisabled\s+Parking" + _OPT,
+        r"\bParking\s+for\s+Disabled" + _OPT,
+    ],
+    "entrance_accessible": [
+        r"\bAccessible\s+Entrance" + _OPT,
+        r"\bHandicap\s+Entrance" + _OPT,
+        r"\bMain\s+Entrance\s+Accessible" + _OPT,
+    ],
+    "restroom_accessible": [
+        r"\bAccessible\s+Restroom" + _OPT,
+        r"\bHandicap\s+Restroom" + _OPT,
+        r"\bDisabled\s+Restroom" + _OPT,
+    ],
+    "exam_room_accessible": [
+        r"\bAccessible\s+Exam\s+Room" + _OPT,
+        r"\bHandicap\s+Exam\s+Room" + _OPT,
+    ],
+    "elevator_accessible": [
+        r"\bElevator\s+Access" + _OPT,
+        r"\bAccessible\s+Elevator" + _OPT,
+    ],
+    "ramp_accessible": [
+        r"\bRamp\s+Access" + _OPT,
+        r"\bWheelchair\s+Ramp" + _OPT,
+        r"\bAccessible\s+Ramp" + _OPT,
+    ],
+    "telemedicine": [
+        r"\bTelemedicine" + _OPT,
+        r"\bTelehealth" + _OPT,
+        r"\bVirtual\s+Care" + _OPT,
+        r"\bRemote\s+Patient\s+Monitoring" + _OPT,
+        r"\bE-Visit" + _OPT,
+    ],
+    "teledentistry": [
+        r"\bTeledentistry" + _OPT,
+        r"\bVirtual\s+Dental" + _OPT,
+        r"\bRemote\s+Dental" + _OPT,
+    ],
 
     # ----------------------------------------------------------- linking keys
     "location_number": [
@@ -379,13 +433,50 @@ FIELD_PATTERNS: dict[str, list[str]] = {
     "billing_address": [
         r"\bBilling\s+Address\s*\([^)]{0,70}\)" + _OPT,
         r"\bBilling\s+Address(?:\s*,?\s*if\s+Different\s+from\s+(?:the\s+)?(?:Primary\s+)?Site)?" + _OPT,
+        r"\bBilling\s+Address\s+on\s+W-?9" + _OPT,
+        r"\bBilling\s+Address\s+on\s+W9" + _OPT,
+        r"\bW-?9\s+Billing\s+Address" + _OPT,
+    ],
+    "billing_address_line2": [
+        r"\bBilling\s+Address\s+Line\s+2" + _OPT,
+        r"\bBilling\s+Address\s+2" + _OPT,
+    ],
+    "billing_city": [
+        r"\bBilling\s+City" + _OPT,
+    ],
+    "billing_state": [
+        r"\bBilling\s+State" + _OPT,
+    ],
+    "billing_zip": [
+        r"\bBilling\s+Zip" + _OPT,
+        r"\bBilling\s+Postal\s+Code" + _OPT,
+    ],
+    "billing_country": [
+        r"\bBilling\s+Country" + _OPT,
     ],
     "billing_phone": [
         r"\bTelephone\s+Number\s*,?\s*if\s+Different\s+from\s+(?:Primary\s+)?Site" + _OPT,
+        r"\bBilling\s+Phone" + _OPT,
     ],
     "billing_contact": [
         r"\bBilling\s+Representative" + _OPT,
         r"\bContact\s+Person" + _OPT,
+        r"\bBilling\s+Contact" + _OPT,
+    ],
+    "billing_email": [
+        r"\bBilling\s+E-?\s?mail" + _OPT,
+        r"\bBilling\s+Email" + _OPT,
+    ],
+    "billing_contact_title": [
+        r"\bBilling\s+Contact\s+Title" + _OPT,
+    ],
+    "w9_billing_address": [
+        r"\bW-?9\s+Billing\s+Address" + _OPT,
+        r"\bBilling\s+Address\s+on\s+W-?9" + _OPT,
+    ],
+    "w9_name": [
+        r"\bName\s+on\s+W-?9" + _OPT,
+        r"\bName\s+as\s+it\s+Appears\s+on\s+W-?9" + _OPT,
     ],
 
     # ------------------------------------------------------------- person name

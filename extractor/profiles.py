@@ -87,25 +87,71 @@ def _extract_nh_fields(doc: Document, tax_id_query: Optional[str] = None) -> Dic
     if not provider_name.strip():
         provider_name = "Unknown"
 
+    # IDs
     dob = _first_obs("dob", ["same_line", "widget_hint"])
     individual_npi = _first_obs("individual_npi", ["same_line", "widget_hint"])
     caqh_id = _first_obs("caqh_id", ["same_line", "widget_hint"])
-    tax_id = _first_obs("tax_id", ["same_line", "widget_hint"]) or _first_obs("primary_tax_id", ["same_line", "widget_hint"])
+    tax_id = _first_obs("tax_id", ["same_line", "widget_hint"])
+    primary_tax_id = _first_obs("primary_tax_id", ["same_line", "widget_hint"])
+    individual_tax_id = _first_obs("individual_tax_id", ["same_line", "widget_hint"])
+    group_tax_id = _first_obs("group_tax_id", ["same_line", "widget_hint"])
     medicaid_id = _first_obs("medicaid_id", ["same_line", "widget_hint"])
     medicaid_state = _first_obs("medicaid_state", ["same_line", "widget_hint"])
     medicare_id = _first_obs("medicare_id", ["same_line", "widget_hint"])
+    dea_number = _first_obs("dea_number", ["same_line", "widget_hint"])
+    dea_state = _first_obs("dea_state", ["same_line", "widget_hint"])
+    dea_issue_date = _first_obs("dea_issue_date", ["same_line", "widget_hint"])
+    dea_expiration_date = _first_obs("dea_expiration_date", ["same_line", "widget_hint"])
+    upin = _first_obs("upin", ["same_line", "widget_hint"])
     license_number = _first_obs("license_number", ["same_line", "widget_hint"])
     license_state = _first_obs("license_state", ["same_line", "widget_hint"])
+    license_issue_date = _first_obs("license_issue_date", ["same_line", "widget_hint"])
     license_expiration = _first_obs("license_expiration_date", ["same_line", "widget_hint"])
     license_status_code = _first_obs("license_status_code", ["same_line", "widget_hint"])
     license_type = _first_obs("license_type", ["same_line", "widget_hint"])
     degree = _first_obs("degree", ["same_line", "widget_hint"])
+    gender = _first_obs("gender", ["same_line", "widget_hint"])
+    
+    # Practice
     practice_name = best_obs("practice_name")
     group_npi = _first_obs("group_npi", ["same_line", "widget_hint"])
-
-    # --- Board/credential info ---
+    group_corporate_name = _first_obs("group_corporate_name", ["same_line", "widget_hint"])
+    group_name_tax = _first_obs("group_name_tax", ["same_line", "widget_hint"])
+    group_number = _first_obs("group_number", ["same_line", "widget_hint"])
+    group_number_corresponding = _first_obs("group_number_corresponding", ["same_line", "widget_hint"])
+    billing_company = _first_obs("billing_company", ["same_line", "widget_hint"])
+    department_name = _first_obs("department_name", ["same_line", "widget_hint"])
+    check_payable_to = _first_obs("check_payable_to", ["same_line", "widget_hint"])
+    building_name = _first_obs("building_name", ["same_line", "widget_hint"])
+    office_manager = _first_obs("office_manager", ["same_line", "widget_hint"])
+    billing_contact = _first_obs("billing_contact", ["same_line", "widget_hint"])
+    
+    # Board/Credentials
     board_name = _first_obs("board_name", ["same_line", "widget_hint"])
     board_expiration = _first_obs("board_expiration_date", ["same_line", "widget_hint"])
+    primary_specialty = _first_obs("primary_specialty", ["same_line", "widget_hint"])
+    secondary_specialty = _first_obs("secondary_specialty", ["same_line", "widget_hint"])
+    specialty = _first_obs("specialty", ["same_line", "widget_hint"])
+    taxonomy = _first_obs("taxonomy", ["same_line", "widget_hint"])
+    
+    # Contact
+    email = _first_obs("email", ["same_line", "widget_hint"])
+    phone = _first_obs("phone", ["same_line", "widget_hint"])
+    fax = _first_obs("fax", ["same_line", "widget_hint"])
+    website = _first_obs("website", ["same_line", "widget_hint"])
+    back_office_phone = _first_obs("back_office_phone", ["same_line", "widget_hint"])
+    site_specific_medicaid = _first_obs("site_specific_medicaid", ["same_line", "widget_hint"])
+    
+    # Home address (for NH form)
+    home_street = _first_obs("street", ["same_line", "widget_hint"])
+    home_suite = _first_obs("suite", ["same_line", "widget_hint"])
+    home_city = _first_obs("city", ["same_line", "widget_hint"])
+    home_state = _first_obs("state", ["same_line", "widget_hint"])
+    home_zip = _first_obs("zip", ["same_line", "widget_hint"])
+    home_county = _first_obs("county", ["same_line", "widget_hint"])
+    home_phone = _first_obs("phone", ["same_line", "widget_hint"])
+    home_email = _first_obs("email", ["same_line", "widget_hint"])
+    home_county = _first_obs("county", ["same_line", "widget_hint"])
 
     # --- Primary practice location ---
     prim_street = _first_obs("street", ["same_line", "widget_hint"])
@@ -133,23 +179,81 @@ def _extract_nh_fields(doc: Document, tax_id_query: Optional[str] = None) -> Dic
     # --- Build result with Tax ID filtering ---
     result: Dict[str, Any] = {
         "provider_name": provider_name.strip(),
+        "first_name": _first_obs("first_name", ["same_line", "widget_hint"]),
+        "last_name": _first_obs("last_name", ["same_line", "widget_hint"]),
+        "middle_name": _first_obs("middle_name", ["same_line", "widget_hint"]),
+        "suffix": _first_obs("suffix", ["same_line", "widget_hint"]),
         "dob": dob,
         "individual_npi": individual_npi,
         "caqh_id": caqh_id,
         "tax_id": tax_id,
+        "individual_tax_id": individual_tax_id,
+        "group_tax_id": group_tax_id,
         "medicaid_id": medicaid_id,
         "medicaid_state": medicaid_state,
         "medicare_id": medicare_id,
+        "dea_number": dea_number,
+        "dea_state": dea_state,
+        "dea_issue_date": dea_issue_date,
+        "dea_expiration_date": dea_expiration_date,
+        "upin": upin,
         "license_number": license_number,
         "license_state": license_state,
+        "license_issue_date": license_issue_date,
         "license_expiration_date": license_expiration,
         "license_status_code": license_status_code,
         "license_type": license_type,
         "degree": degree,
+        "gender": gender,
         "practice_name": practice_name,
+        "group_corporate_name": group_corporate_name,
+        "group_name_tax": group_name_tax,
         "group_npi": group_npi,
+        "group_number": group_number,
+        "group_number_corresponding": group_number_corresponding,
+        "billing_company": billing_company,
+        "department_name": department_name,
+        "check_payable_to": check_payable_to,
+        "building_name": building_name,
+        "office_manager": office_manager,
+        "billing_contact": billing_contact,
         "board_name": board_name,
         "board_expiration_date": board_expiration,
+        "primary_specialty": primary_specialty,
+        "secondary_specialty": secondary_specialty,
+        "specialty": specialty,
+        "taxonomy": taxonomy,
+        "email": email,
+        "phone": phone,
+        "fax": fax,
+        "website": website,
+        "back_office_phone": back_office_phone,
+        "site_specific_medicaid": site_specific_medicaid,
+        # Handicap Accessibility
+        "handicap_accessible": _first_obs("handicap_accessible", ["same_line", "widget_hint"]),
+        "accessibility_features": _first_obs("accessibility_features", ["same_line", "widget_hint"]),
+        "parking_accessible": _first_obs("parking_accessible", ["same_line", "widget_hint"]),
+        "entrance_accessible": _first_obs("entrance_accessible", ["same_line", "widget_hint"]),
+        "restroom_accessible": _first_obs("restroom_accessible", ["same_line", "widget_hint"]),
+        "exam_room_accessible": _first_obs("exam_room_accessible", ["same_line", "widget_hint"]),
+        "elevator_accessible": _first_obs("elevator_accessible", ["same_line", "widget_hint"]),
+        "ramp_accessible": _first_obs("ramp_accessible", ["same_line", "widget_hint"]),
+        # Telemedicine/Teledentistry
+        "telemedicine": _first_obs("telemedicine", ["same_line", "widget_hint"]),
+        "teledentistry": _first_obs("teledentistry", ["same_line", "widget_hint"]),
+        # Billing Address (from W9 or application)
+        "billing_address": _first_obs("billing_address", ["same_line", "widget_hint"]),
+        "billing_address_line2": _first_obs("billing_address_line2", ["same_line", "widget_hint"]),
+        "billing_city": _first_obs("billing_city", ["same_line", "widget_hint"]),
+        "billing_state": _first_obs("billing_state", ["same_line", "widget_hint"]),
+        "billing_zip": _first_obs("billing_zip", ["same_line", "widget_hint"]),
+        "billing_country": _first_obs("billing_country", ["same_line", "widget_hint"]),
+        "billing_phone": _first_obs("billing_phone", ["same_line", "widget_hint"]),
+        "billing_contact": _first_obs("billing_contact", ["same_line", "widget_hint"]),
+        "billing_email": _first_obs("billing_email", ["same_line", "widget_hint"]),
+        "billing_contact_title": _first_obs("billing_contact_title", ["same_line", "widget_hint"]),
+        "w9_billing_address": _first_obs("w9_billing_address", ["same_line", "widget_hint"]),
+        "w9_name": _first_obs("w9_name", ["same_line", "widget_hint"]),
         "primary_location": {
             "street": prim_street,
             "suite": prim_suite,
@@ -172,6 +276,91 @@ def _extract_nh_fields(doc: Document, tax_id_query: Optional[str] = None) -> Dic
             "fax": sec_fax,
         },
         "form_type": "nh_caqh_data_form",
+        # Additional fields for clean output
+        "full_name": provider_name.strip(),
+        "npi": individual_npi,
+        "npi_1": individual_npi,
+        "caqh_id": caqh_id,
+        "alias_name": _first_obs("other_name", ["same_line", "widget_hint"]),
+        "aka": _first_obs("other_name", ["same_line", "widget_hint"]),
+        "other_first_name": _first_obs("other_first_name", ["same_line", "widget_hint"]),
+        "other_last_name": _first_obs("other_last_name", ["same_line", "widget_hint"]),
+        "other_middle_name": _first_obs("other_middle_name", ["same_line", "widget_hint"]),
+        "primary_location": {
+            "street": prim_street,
+            "suite": prim_suite,
+            "city": prim_city,
+            "state": prim_state,
+            "zip": prim_zip,
+            "county": prim_county,
+            "phone": prim_phone,
+            "fax": prim_fax,
+            "email": prim_email,
+            "hours": prim_hours,
+        },
+        "secondary_locations": [
+            {
+                "street": sec_street,
+                "suite": sec_suite,
+                "city": sec_city,
+                "state": sec_state,
+                "zip": sec_zip,
+                "phone": sec_phone,
+                "fax": sec_fax,
+            }
+        ] if sec_street or sec_city or sec_state else [],
+        "office_manager": office_manager,
+        "billing_contact": billing_contact,
+        "dea_number": dea_number,
+        "upin": upin,
+        "dea_number": dea_number,
+        "dea_state": dea_state,
+        "dea_issue_date": dea_issue_date,
+        "dea_expiration_date": dea_expiration_date,
+        "gender": gender,
+        "individual_tax_id": individual_tax_id,
+        "group_tax_id": group_tax_id,
+        "primary_tax_id": primary_tax_id,
+        "medicare_id": medicare_id,
+        "medicaid_id": medicaid_id,
+        "medicaid_state": medicaid_state,
+        "license_number": license_number,
+        "license_state": license_state,
+        "license_issue_date": license_issue_date,
+        "license_expiration_date": license_expiration,
+        "license_status_code": license_status_code,
+        "license_type": license_type,
+        "degree": degree,
+        "practice_name": practice_name,
+        "group_corporate_name": group_corporate_name,
+        "group_name_tax": group_name_tax,
+        "group_npi": group_npi,
+        "group_number": group_number,
+        "group_number_corresponding": group_number_corresponding,
+        "billing_company": billing_company,
+        "department_name": department_name,
+        "check_payable_to": check_payable_to,
+        "building_name": building_name,
+        "board_name": board_name,
+        "board_expiration_date": board_expiration,
+        "primary_specialty": primary_specialty,
+        "secondary_specialty": secondary_specialty,
+        "specialty": specialty,
+        "taxonomy": taxonomy,
+        "email": email,
+        "phone": phone,
+        "fax": fax,
+        "website": website,
+        "back_office_phone": back_office_phone,
+        "site_specific_medicaid": site_specific_medicaid,
+        "home_street": home_street,
+        "home_suite": home_suite,
+        "home_city": home_city,
+        "home_state": home_state,
+        "home_zip": home_zip,
+        "home_phone": home_phone,
+        "home_email": home_email,
+        "home_county": home_county,
     }
 
     # Tax ID filtering: if tax_id_query provided, only keep data belonging to that Tax ID
@@ -238,22 +427,47 @@ def _extract_caqh_application_fields(
     other_middle_name = omn if omn is not None else (omn or "")
     middle_name = middle_name if middle_name else ""
     other_middle_name = other_middle_name if other_middle_name else ""
+    
+    suffix = _above_val("suffix")
 
     # --- IDs ---
     caqh_id = _above_val("caqh_id")
     ssn = _above_val("ssn")
     individual_npi = _above_val("individual_npi")
     group_npi = _above_val("group_npi")
-
+    individual_tax_id = _above_val("individual_tax_id")
+    group_tax_id = _above_val("group_tax_id")
+    primary_tax_id = _above_val("primary_tax_id")
+    tax_id = _above_val("tax_id") or _above_val("primary_tax_id")
+    medicare_id = _above_val("medicare_id")
+    medicaid_id = _above_val("medicaid_id")
+    medicaid_state = _above_val("medicaid_state")
+    dea_number = _above_val("dea_number")
+    dea_state = _above_val("dea_state")
+    dea_issue_date = _above_val("dea_issue_date")
+    dea_expiration_date = _above_val("dea_expiration_date")
+    upin = _above_val("upin")
+    license_number = _above_val("license_number")
+    license_state = _above_val("license_state")
+    license_issue_date = _above_val("license_issue_date")
+    license_expiration_date = _above_val("license_expiration_date")
+    license_status_code = _above_val("license_status_code")
+    license_type = _above_val("license_type")
+    degree = _above_val("degree")
+    gender = _above_val("gender")
+    
     # --- Section 1: Personal Information ---
     home_street = _above_val("street")
     home_suite = _above_val("suite")
     home_city = _above_val("city")
     home_state = _above_val("state")
     home_zip = _above_val("zip")
+    home_county = _above_val("county")
     home_phone = _above_val("phone")
+    home_fax = _above_val("fax")
     home_email = _above_val("email")
-
+    home_hours = _above_val("hours")
+    
     # --- Section 2: Education and Training ---
     undergrad_school = _above_val("street")  # reused field for school name
     degree = _above_val("degree")
@@ -261,25 +475,41 @@ def _extract_caqh_application_fields(
     undergrad_city = _above_val("city")
     undergrad_state = _above_val("state")
     undergrad_zip = _above_val("zip")
-
+    undergrad_phone = _above_val("phone")
+    undergrad_fax = _above_val("fax")
+    
     # --- Section 3: Specialty ---
     primary_specialty = _above_val("primary_specialty")
     secondary_specialty = _above_val("secondary_specialty")
+    specialty = _above_val("specialty")
     taxonomy = _above_val("taxonomy")
-
+    board_name = _above_val("board_name")
+    board_expiration_date = _above_val("board_expiration_date")
+    
     # --- Section 4: Primary Practice Location (p7-10) + Supplemental (p25-29) ---
     prim_practice_name = _above_val("practice_name")
     prim_group_corporate_name = _above_val("group_corporate_name")
+    prim_group_name_tax = _above_val("group_name_tax")
+    prim_group_number = _above_val("group_number")
+    prim_group_number_corresponding = _above_val("group_number_corresponding")
+    prim_billing_company = _above_val("billing_company")
+    prim_department_name = _above_val("department_name")
+    prim_check_payable_to = _above_val("check_payable_to")
+    prim_building_name = _above_val("building_name")
+    prim_office_manager = _above_val("office_manager")
+    prim_billing_contact = _above_val("billing_contact")
     prim_street = _above_val("street")
     prim_suite = _above_val("suite")
     prim_city = _above_val("city")
     prim_state = _above_val("state")
     prim_zip = _above_val("zip")
+    prim_county = _above_val("county")
     prim_phone = _above_val("phone")
     prim_fax = _above_val("fax")
     prim_email = _above_val("email")
-    prim_office_manager = _above_val("office_manager")
-    prim_billing_contact = _above_val("billing_contact")
+    prim_hours = _above_val("hours")
+    prim_back_office_phone = _above_val("back_office_phone")
+    prim_site_specific_medicaid = _above_val("site_specific_medicaid")
 
     # Supplemental LOCATION # pages (p25-29, 5-page bundle)
     supplemental_locations: List[Dict[str, Any]] = []
@@ -333,6 +563,10 @@ def _extract_caqh_application_fields(
         "other_first_name": other_first_name,
         "other_last_name": other_last_name,
         "other_middle_name": other_middle_name,
+        "suffix": suffix,
+        "full_name": f"{first_name} {last_name}".strip(),
+        "npi": individual_npi,
+        "npi_1": individual_npi,
         "caqh_id": caqh_id,
         "ssn": ssn,
         "individual_npi": individual_npi,
@@ -364,6 +598,25 @@ def _extract_caqh_application_fields(
         },
         "supplemental_locations": supplemental_locations,
         "form_type": "caqh_application",
+        # Alias/AKA/Other names
+        "alias_name": _above_val("other_name"),
+        "aka": _above_val("other_name"),
+        "other_first_name": other_first_name,
+        "other_last_name": other_last_name,
+        "other_middle_name": other_middle_name,
+        # Billing Address (from W9 or application)
+        "billing_address": _above_val("billing_address"),
+        "billing_address_line2": _above_val("billing_address_line2"),
+        "billing_city": _above_val("billing_city"),
+        "billing_state": _above_val("billing_state"),
+        "billing_zip": _above_val("billing_zip"),
+        "billing_country": _above_val("billing_country"),
+        "billing_phone": _above_val("billing_phone"),
+        "billing_contact": _above_val("billing_contact"),
+        "billing_email": _above_val("billing_email"),
+        "billing_contact_title": _above_val("billing_contact_title"),
+        "w9_billing_address": _above_val("w9_billing_address"),
+        "w9_name": _above_val("w9_name"),
     }
 
     return result

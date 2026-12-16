@@ -156,14 +156,43 @@ def api_extract() -> dict:
                 # resolver for location/tax ID grouping
                 # Build provider dict from profiles extraction (form-specific)
                 provider_info: dict = {}
-                # Common provider fields across profiles
-                for key in ["provider_name", "first_name", "last_name", "middle_name",
-                           "other_first_name", "other_last_name", "other_middle_name",
-                           "individual_npi", "group_npi", "caqh_id", "ssn", "tax_id",
-                           "dob", "medicaid_id", "medicaid_state", "medicare_id",
-                           "license_number", "license_state", "license_expiration_date",
-                           "license_status_code", "license_type", "degree",
-                           "practice_name", "board_name", "board_expiration_date"]:
+                # EXACT FIELDS REQUESTED - Clean output with all required fields
+                for key in [
+                    # Identity
+                    "provider_name", "first_name", "last_name", "middle_name", "full_name",
+                    # NPIs
+                    "individual_npi", "group_npi", "npi", "npi_1",
+                    # Specialties
+                    "primary_specialty", "secondary_specialty", "specialty",
+                    # License
+                    "license_number", "license_state", "license_expiration_date",
+                    # Demographics
+                    "dob", "ssn", "gender",
+                    # Primary location
+                    "primary_location", "street", "suite", "city", "state", "zip", "county",
+                    # Secondary locations
+                    "secondary_location", "secondary_locations",
+                    # Contact
+                    "phone", "fax", "email", "office_manager", "billing_contact",
+                    # IDs
+                    "tax_id", "caqh_id", "dea_number",
+                    # Practice
+                    "practice_name", "group_name_tax",
+                    # Alias/AKA/Other names
+                    "alias_name", "aka", "other_first_name", "other_last_name", "other_middle_name",
+                    "suffix",
+                    # Handicap Accessibility
+                    "handicap_accessible", "accessibility_features", "parking_accessible",
+                    "entrance_accessible", "restroom_accessible", "exam_room_accessible",
+                    "elevator_accessible", "ramp_accessible",
+                    # Telemedicine/Teledentistry
+                    "telemedicine", "teledentistry",
+                    # Billing Address (from W9 or application)
+                    "billing_address", "billing_address_line2", "billing_city",
+                    "billing_state", "billing_zip", "billing_country",
+                    "billing_phone", "billing_contact", "billing_email",
+                    "billing_contact_title", "w9_billing_address", "w9_name",
+                ]:
                     if key in result:
                         provider_info[key] = result[key]
                 # If provider_name not set, build from first/last name

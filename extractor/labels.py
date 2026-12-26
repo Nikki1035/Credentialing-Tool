@@ -160,7 +160,8 @@ FIELD_PATTERNS: dict[str, list[str]] = {
         r"\bUPIN(?:\s+Number)?" + _OPT,
     ],
     "dea_number": [
-        r"\b(?:Federal\s+)?DEA\s+(?:License\s+)?(?:Number|No\.?|#)" + _OPT,
+        r"\b(?:Federal\s+)?DEA\s+(?:(?:License|Registration|Reg\.?)\s+)?"
+        r"(?:Number|No\.?|#)" + _OPT,
         r"\bDEA\s+License\s+Number" + _OPT,
         r"\bDEA\s+Registration\s+(?:Number|No\.?|#)" + _OPT,
     ],

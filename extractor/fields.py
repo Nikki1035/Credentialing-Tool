@@ -258,16 +258,27 @@ def _valid_id_text(raw: str, *, max_len: int = 30) -> str:
     s = re.split(r"\s{2,}", s)[0]
     words = s.split()
     if len(words) > 1:
+        # A leading ID-shaped token followed by prose/stamp text
+        # ("FE7394810 CONFIDENTIAL INFORMATION") is the value plus noise:
+        # keep just the ID token.  A trailing letter run of 4+ disqualifies
+        # ("3-digit" is chrome, not an id).
+        first = words[0].strip(".,-:")
+        if (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.\-/]{2,29}", first)
+                and re.search(r"\d", first)
+                and not re.search(r"[A-Za-z]{4}$", first)
+                and first.upper() not in {"N/A", "NA", "NONE", "NULL"}):
+            s = first
         # Allow spaced ids such as "MD.321456" split by OCR, but reject prose.
-        if any(len(w.strip(".,-")) > 5 and w.strip(".,-").isalpha() for w in words):
+        elif any(len(w.strip(".,-")) > 5 and w.strip(".,-").isalpha() for w in words):
             return ""
-        if len(words) > 3:
+        elif len(words) > 3:
             return ""
         # Never glue a placeholder answer onto an id ("N/A 06/30/2027 X"
         # must not become "N/A06/30/2027X").
-        if any(w.strip(".,-:").upper() in {"N/A", "NA", "NONE", "NULL"} for w in words):
+        elif any(w.strip(".,-:").upper() in {"N/A", "NA", "NONE", "NULL"} for w in words):
             return ""
-        s = "".join(words)
+        else:
+            s = "".join(words)
     s = s.strip(".,;:-/")
     s = re.sub(r"^(?:no\.?|number|#)\s*[:#]?\s*", "", s, flags=re.IGNORECASE)
     if not s or len(s) > max_len:

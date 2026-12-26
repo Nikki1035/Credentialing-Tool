@@ -771,6 +771,12 @@ def normalize_field_value(field: str, raw: object, label_text: str = "",
         if field in {"practice_name", "group_corporate_name"} and re.search(
                 r"\b(?:email|phone|fax|tax id|npi|address|suite|city|state|zip)\b", low):
             return ""
+        # A lone function word is instruction prose, never a business name
+        # ("... Ownership Interest in Practice Name in ...").
+        if field in {"practice_name", "group_corporate_name"} and low in {
+                "in", "the", "of", "to", "a", "an", "and", "or", "for", "on",
+                "at", "is", "it", "as", "by", "with", "from", "this", "that"}:
+            return ""
         if field == "board_name" and re.search(
                 r"\b(?:exam|exams|applicable|certification\s+of|code|codes|code\s+lists?|"
                 r"initial|recert|date\s+of|specialty\s+boards?|under\s+this|"

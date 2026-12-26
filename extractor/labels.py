@@ -213,8 +213,9 @@ FIELD_PATTERNS: dict[str, list[str]] = {
     ],
     # --------------------------------------------------------------- practice
     "practice_name": [
-        r"\bPhysician\s+Group\s*/\s*Practice\s+Name(?:\s+To\s+Appear\s+In\s+(?:The\s+)?Directory)?(?:\s*\(\s*Do\s+Not\s+Abbreviate\s*\))?\s*\*?\s*[:#]?",
-        r"\bGroup\s+Name\s*/\s*Practice\s+Name(?:\s+To\s+Appear\s+In\s+The\s+Directory)?\s*[:#]?",
+        r"\bPhysician\s+Group\s*/\s*Practice\s+Name(?:\s*\(?\s*To\s+Appear\s+In\s+(?:The\s+)?Directory\s*\)?)?"
+        r"(?:\s*\(\s*Do\s+Not\s+Abbreviate\s*\))?\s*\*?\s*[:#]?",
+        r"\bGroup\s+Name\s*/\s*Practice\s+Name(?:\s*\(?\s*To\s+Appear\s+In\s+(?:The\s+)?Directory\s*\)?)?\s*[:#]?",
         r"\b(?:Primary\s+)?Site\s+Group\s*/\s*Business\s+Name" + _OPT,
         r"\bGroup\s*/\s*Business\s+Name(?:\s+As\s+It\s+Appears[^:]{0,30})?\s*[:#]?",
         r"\bPrimary\s+Practice\s+Name" + _OPT,

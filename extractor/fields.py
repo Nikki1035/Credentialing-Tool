@@ -14,6 +14,7 @@ can show evidence for low-confidence handwritten values.
 """
 from __future__ import annotations
 
+import contextvars
 import math
 import re
 from dataclasses import asdict, dataclass
@@ -541,7 +542,15 @@ def _clean_specialty(raw: str) -> str:
     s = re.sub(r"\bDecline\s+to\b.*$", "", s, flags=re.I).strip(" ,;-")
     if not s:
         return ""
+    if _is_placeholder(s):
+        return ""
     if _has_boilerplate(s):
+        return ""
+    # Education/training table chrome and code-list instructions bleeding in
+    # from neighbouring captions ("From/To Restrictions", "associated 3-digit
+    # code", "Educational Council for Foreign Graduates").
+    if re.search(r"\b(?:from\s*/\s*to|restrictions?|digit|associated|council|foreign)\b",
+                 s, re.I):
         return ""
     if re.search(r"\b(?:taxonomy|practitioners?|secondary\s+specialty|primary\s+specialty|specialty)\b", s, re.I):
         return ""
@@ -752,8 +761,12 @@ def normalize_field_value(field: str, raw: object, label_text: str = "",
                 r"\b(?:email|phone|fax|tax id|npi|address|suite|city|state|zip)\b", low):
             return ""
         if field == "board_name" and re.search(
-                r"\b(?:exam|exams|applicable|certification\s+of|code\s+lists?|"
-                r"initial|recert|date\s+of|specialty\s+boards?)\b", low):
+                r"\b(?:exam|exams|applicable|certification\s+of|code|codes|code\s+lists?|"
+                r"initial|recert|date\s+of|specialty\s+boards?|under\s+this|"
+                r"mm\s*dd\s*yyyy|dd\s*mm\s*yyyy|mm\s*/\s*dd\s*/\s*yyyy)\b", low):
+            return ""
+        # Date-format placeholders are comb-header chrome, never a board.
+        if field == "board_name" and re.search(r"\b(?:yyyy|mm/dd|dd/mm)\b", low):
             return ""
         return s
 
@@ -774,7 +787,9 @@ def _clean_yes_no(raw: str) -> str:
     """Normalise a Yes/No questionnaire answer.
 
     Printed option rows ("Yes No") and N/A responses are ambiguous/empty and
-    return "" so blank forms stay clean; a single clear answer wins.
+    return "" so blank forms stay clean; a single clear answer wins.  A
+    checked-box mark on the option row (``X YES NO`` / ``YES X NO``) selects
+    the marked option — the convention comes from the document.
     """
     s = _strip_edges(clean_value(raw, 60))
     if not s:
@@ -782,6 +797,13 @@ def _clean_yes_no(raw: str) -> str:
     low = s.lower()
     if re.search(r"\bn\s*/\s*a\b|\bna\b|\bnot\s+applicable\b", low):
         return ""
+    conv = _CB_CONV.get()
+    marked = _marked_option(s, ("YES", "NO"), conv)
+    if not marked:
+        marked = _marked_option(s, ("YES", "NO"),
+                                "before" if conv == "after" else "after")
+    if marked:
+        return marked
     yes = bool(re.search(r"\byes\b|\byes\.|\by\b", low))
     no = bool(re.search(r"\bno\b|\bnone\b|\bn\b", low))
     if yes and not no:
@@ -794,22 +816,80 @@ def _clean_yes_no(raw: str) -> str:
 _MARK_OPTIONS_RE = re.compile(r"[\s,;•·]+")
 _MARK_CHARS = {"X", "✓", "✔", "☒", "■", "◼", "●", "☑"}
 
+# Option words used to vote on the checked-box convention of a document.
+_CB_OPTION_WORDS = {"YES", "NO", "MALE", "FEMALE"}
 
-def _marked_option(raw: str, options: tuple[str, ...]) -> str:
-    """Return the option immediately preceded by a selection mark.
+# Per-extraction checked-box convention ("before" = the mark precedes its
+# label, CAQH/KY style; "after" = the mark follows its label, NC style).
+# Set once per document by :func:`extract_observations`; the default keeps
+# standalone callers on the historical mark-before behaviour.
+_CB_CONV: "contextvars.ContextVar[str]" = contextvars.ContextVar(
+    "_cb_conv", default="before")
 
-    Flattened CAQH/KY forms render a checked box as an X/✓ glyph placed just
-    before the option label, e.g. ``GENDER* MALE X FEMALE`` -> Female.
+
+def _detect_checkbox_convention(doc: Document) -> str:
+    """Detect where checked-box marks sit relative to option labels.
+
+    Flattened forms render a checked box as an X/✓ glyph.  Some forms place
+    the box BEFORE its label (``☒ YES ☐ NO`` -> ``X YES NO``), others AFTER
+    (``YES ☒`` / ``NO ☐`` -> ``Male Female X``).  A mark sitting between two
+    options (``YES X NO``) is ambiguous on its own; unambiguous marks
+    elsewhere in the document vote for the convention.  Default: before.
+    """
+    before = after = 0
+    for page in doc.pages:
+        for line in page.lines:
+            toks = [t.text.strip(".·•,") for t in sorted(line.tokens, key=lambda t: t.x0)]
+            toks = [t for t in toks if t]
+            for i, t in enumerate(toks):
+                if t not in _MARK_CHARS:
+                    continue
+                prev_opt = any(toks[j].upper() in _CB_OPTION_WORDS
+                               for j in range(max(0, i - 2), i))
+                next_opt = any(toks[j].upper() in _CB_OPTION_WORDS
+                               for j in range(i + 1, min(len(toks), i + 3)))
+                if prev_opt and not next_opt:
+                    after += 1
+                elif next_opt and not prev_opt:
+                    before += 1
+    return "after" if after > before else "before"
+
+
+def _marked_option(raw: str, options: tuple[str, ...], conv: str = "before") -> str:
+    """Return the option selected by a checked-box mark (X/✓ glyph).
+
+    Flattened forms render a checked box as an X/✓ glyph next to its option
+    label.  ``conv="before"`` means the mark precedes the label
+    (``GENDER* MALE X FEMALE`` -> Female, CAQH/KY style); ``conv="after"``
+    means the mark follows the label (``Male Female X`` -> Female, NC style).
+    The option set bounds the search so unrelated glyphs cannot select.
     """
     toks = [t for t in _MARK_OPTIONS_RE.split(raw.upper()) if t.strip(".·•")]
+
+    def _opt_at(i: int) -> str:
+        t2c = toks[i].strip(".·•,")
+        for opt in options:
+            if t2c == opt or t2c.startswith(opt):
+                return opt
+        return ""
+
+    if conv == "after":
+        for i, t in enumerate(toks):
+            tt = t.strip(".·•")
+            if tt in _MARK_CHARS or tt == "X":
+                # Option immediately before the mark (noise tokens skipped).
+                for j in range(i - 1, max(-1, i - 4), -1):
+                    o = _opt_at(j)
+                    if o:
+                        return o
+        return ""
     for i, t in enumerate(toks):
         tt = t.strip(".·•")
         if tt in _MARK_CHARS or tt == "X":
-            for t2 in toks[i + 1:]:
-                t2c = t2.strip(".·•,")
-                for opt in options:
-                    if t2c == opt or t2c.startswith(opt):
-                        return opt
+            for j in range(i + 1, len(toks)):
+                o = _opt_at(j)
+                if o:
+                    return o
     return ""
 
 
@@ -818,8 +898,15 @@ def _clean_gender(raw: str) -> str:
     s = _strip_edges(clean_value(raw, 60))
     if not s:
         return ""
-    # Checked-box marker: "MALE X FEMALE" -> Female (mark precedes the option).
-    marked = _marked_option(s, ("MALE", "FEMALE"))
+    # Checked-box marker: "MALE X FEMALE" -> Female (mark-before convention)
+    # or "Male Female X" -> Female (mark-after convention).  The document's
+    # convention comes from its unambiguous rows; try the other one as a
+    # fallback so a lone mixed-layout row still resolves.
+    conv = _CB_CONV.get()
+    marked = _marked_option(s, ("MALE", "FEMALE"), conv)
+    if not marked:
+        marked = _marked_option(s, ("MALE", "FEMALE"),
+                                "before" if conv == "after" else "after")
     if marked:
         return marked.title()
     low = s.lower()
@@ -1361,6 +1448,9 @@ def extract_observations(doc: Document, trust_hints: str = "person") -> list[Obs
     observations: list[Observation] = []
     boundary_rx = boundary_regex()
     cap_rows = _caption_rows(doc)
+    # Per-document checked-box convention (mark before/after its option
+    # label) so Yes/No and Gender rows with X glyphs resolve correctly.
+    _CB_CONV.set(_detect_checkbox_convention(doc))
 
     for page in doc.pages:
         lines = page.lines

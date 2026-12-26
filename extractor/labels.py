@@ -257,7 +257,9 @@ FIELD_PATTERNS: dict[str, list[str]] = {
         r"\bSpecialty\s+practiced\s+at\s+this\s+(?:site|location)" + _OPT,
         r"\bClinical\s+Specialty" + _OPT,
         r"\b(?:Areas?\s+of\s+)?Clinical\s+Expertise" + _OPT,
-        r"\bSpecialty" + _OPT,
+        # Not "specialty(ies)." inside an instruction sentence.  No trailing
+        # \b: widget field names like "Specialty1.11.0.0" rely on the prefix.
+        r"\bSpecialty(?!\(?ies)" + _OPT,
     ],
     "board_name": [
         r"\b(?:Primary|Secondary)\s+Specialty\s+Board" + _OPT,

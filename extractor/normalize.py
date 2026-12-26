@@ -265,6 +265,41 @@ def extract_date(value: object) -> str:
     return ""
 
 
+_COMB_DATE_RE = re.compile(
+    r"M\s*(\d)\s*M\s*(\d)\s*D\s*(\d)\s*D\s*(\d)\s*Y?\s*(\d)\s*Y?\s*(\d)\s*Y?\s*(\d)\s*Y?\s*(\d)",
+    re.IGNORECASE,
+)
+_COMB_DATE_LOOSE_RE = re.compile(
+    r"M\s*(\d)\s*M\s*(\d)\s*D\s*(\d)\s*D\s*(\d)\s*(?:Y\s*(\d)\s*){0,4}",
+    re.IGNORECASE,
+)
+
+
+def extract_comb_date(value: object) -> str:
+    """Assemble a date from CAQH-style comb boxes.
+
+    Flattened CAQH forms render dates as one character per box with M/D/Y
+    markers, e.g. ``M 0 M 3 D 1 D 4 Y 1 Y 9 Y 8 Y 5`` -> ``03/14/1985``.
+    Empty combs ("M M D D Y Y Y Y") yield "".
+    """
+    text = str(value or "")
+    if not text:
+        return ""
+    m = _COMB_DATE_RE.search(text)
+    if m:
+        mm, dd = m.group(1) + m.group(2), m.group(3) + m.group(4)
+        yyyy = m.group(5) + m.group(6) + m.group(7) + m.group(8)
+        if 1 <= int(mm) <= 12 and 1 <= int(dd) <= 31 and 1900 <= int(yyyy) <= 2100:
+            return f"{mm}/{dd}/{yyyy}"
+        return ""
+    m = _COMB_DATE_LOOSE_RE.search(text)
+    if m:
+        mm, dd = m.group(1) + m.group(2), m.group(3) + m.group(4)
+        if 1 <= int(mm) <= 12 and 1 <= int(dd) <= 31:
+            return f"{mm}/{dd}"
+    return ""
+
+
 # ---------------------------------------------------------------------------
 # Person names
 # ---------------------------------------------------------------------------

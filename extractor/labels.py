@@ -306,6 +306,7 @@ FIELD_PATTERNS: dict[str, list[str]] = {
         r"\bSite\s+Address" + _OPT,
         r"\bStreet\s+Address" + _OPT,
         r"\bAddress\s+Line\s*1" + _OPT,
+        r"\bAddress\b(?=\s*[:#])",
         r"\bSTREET\s*\*?(?=\s|$)",
     ],
     "suite": [
@@ -334,7 +335,8 @@ FIELD_PATTERNS: dict[str, list[str]] = {
         r"\bCountry\s+of\s+Birth" + _OPT,
         r"\bCountry\s+of\s+Issue" + _OPT,
         r"\bCOUNTRY\s+CODE" + _OPT,
-        r"\bCountry\b" + _OPT,
+        # NOTE: a bare \bCountry\b pattern was removed — it matched the word
+        # "Country" inside practice names like "Hill Country Orthopedic".
     ],
     "zip": [
         r"\bZip\s*Code" + _OPT,

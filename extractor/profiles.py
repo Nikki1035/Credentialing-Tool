@@ -28,7 +28,7 @@ from collections import OrderedDict, defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
 from .models import Document, PageData, Line, Token
-from .fields import Observation, extract_observations, normalize_field_value
+from .fields import Observation, extract_observations, normalize_field_value, parse_combined_name
 from .normalize import normalize_tax_id
 
 
@@ -427,23 +427,35 @@ _LOC_FIELDS = {
     "billing_phone", "billing_fax", "billing_email",
 }
 
-# Heading-line anchors: (regex, role, number-group).  ``number`` None means the
-# segment number is auto-assigned.
-_HEADING_ANCHORS: List[Tuple[re.Pattern, str, Optional[int]]] = [
-    (re.compile(r"\bprimary\s+practice\s+location\b", re.I), "primary", None),
-    (re.compile(r"\bprimary\s+practice\b(?!s)", re.I), "primary", None),
-    (re.compile(r"\b(?:second|2nd)\s+practice\s+location\b", re.I), "secondary", None),
-    (re.compile(r"\bthird\s+practice\s+location\b", re.I), "additional", 3),
-    (re.compile(r"\bfourth\s+practice\s+location\b", re.I), "additional", 4),
-    (re.compile(r"\bfifth\s+practice\s+location\b", re.I), "additional", 5),
-    (re.compile(r"\b(?:additional|other)\s+practice\s+locations?\b", re.I), "additional", None),
-    (re.compile(r"\bsection\s+[kmi]\b.*\bprimary\s+site\b", re.I), "primary", None),
-    (re.compile(r"\bsection\s+[kmi]\b.*\badditional\s+site\b", re.I), "additional", None),
-    (re.compile(r"^\s*primary\s+office\s*$", re.I), "primary", None),
-    (re.compile(r"^\s*secondary\s+office\s*$", re.I), "secondary", None),
-    (re.compile(r"\bpractice\s+location\s+information\s*[-\u2013]\s*primary\s+office\b", re.I), "primary", None),
+# Heading-line anchors: (regex, role, number-group, forward_only).
+# ``number`` None means the segment number is auto-assigned.  Order matters:
+# the first match on a line wins, so more specific patterns come first.
+# ``forward_only`` headings only switch segments forward (primary -> ... ->
+# covering); every other heading is authoritative and always switches, so a
+# shuffled page order (e.g. a "SECONDARY" page printed before the "PRIMARY"
+# page) still resolves to the right segments.  The generic "Practice Location
+# Information" line stays forward-only because TX repeats it as a per-attachment
+# instruction ("... - continued", "Please answer ...").
+_HEADING_ANCHORS: List[Tuple[re.Pattern, str, Optional[int], bool]] = [
     # CAQH / KAPER Section 4 primary (NOT the "- Page N of 5" supplemental bundles).
-    (re.compile(r"\bsection\s+4\s+practice\s+location\s+information\b(?!\s*[-\u2013]\s*page)", re.I), "primary", None),
+    (re.compile(r"\bsection\s+4\s+practice\s+location\s+information\b(?!\s*[-\u2013]\s*page)", re.I), "primary", None, False),
+    (re.compile(r"\bsection\s+[kmi]\b.*\bprimary\s+site\b", re.I), "primary", None, False),
+    (re.compile(r"\bsection\s+[kmi]\b.*\badditional\s+site\b", re.I), "additional", None, False),
+    (re.compile(r"\bprimary\s+practice\s+location\b", re.I), "primary", None, False),
+    (re.compile(r"\bprimary\s+practice\b(?!s)", re.I), "primary", None, False),
+    (re.compile(r"\b(?:second|2nd)\s+practice\s+location\b", re.I), "secondary", None, False),
+    (re.compile(r"\bthird\s+practice\s+location\b", re.I), "additional", 3, False),
+    (re.compile(r"\bfourth\s+practice\s+location\b", re.I), "additional", 4, False),
+    (re.compile(r"\bfifth\s+practice\s+location\b", re.I), "additional", 5, False),
+    (re.compile(r"\b(?:additional|other)\s+practice\s+locations?\b", re.I), "additional", None, False),
+    (re.compile(r"\b(?:additional|other)\s+office\s+address\b", re.I), "additional", None, False),
+    (re.compile(r"\bprimary\s+office\s+address\b", re.I), "primary", None, False),
+    (re.compile(r"\bsecondary\s+office\s+address\b", re.I), "secondary", None, False),
+    (re.compile(r"^\s*primary\s+office\s*$", re.I), "primary", None, False),
+    (re.compile(r"^\s*secondary\s+office\s*$", re.I), "secondary", None, False),
+    (re.compile(r"\bpractice\s+location\s+information\s*[-\u2013]\s*primary\s+office\b", re.I), "primary", None, False),
+    # Generic section head — forward-only (repeated on TX attachment pages).
+    (re.compile(r"\bpractice\s+location\s+information\b", re.I), "primary", None, True),
 ]
 
 # A section/chapter/part heading that is not location-related closes the current
@@ -457,12 +469,16 @@ _ROMAN_BREAK_RE = re.compile(r"^\s*[IVX]{1,4}\.\s+[A-Z]")
 
 # Instructional sentences that merely *mention* a section name ("Please check
 # this box and complete and submit Attachment F if you have other practice
-# locations.") must not be treated as real headings/anchors.
+# locations.") must not be treated as real headings/anchors.  The guard looks
+# at the text BEFORE the match: a heading whose prefix is clean is real even
+# when a parenthetical instruction follows ("5. Primary Office Address (If you
+# maintain more than one office, ...)").
 _HEADING_BOILERPLATE = re.compile(
     r"\b(?:please|check\s+(?:this|all|here)|submit|complete\s+and|"
     r"if\s+you\s+have|make\s+copies|photocopy|additional\s+sheet|"
     r"specify|indicate\s+the|note\s*:|use\s+the|refer\s+to|see\s+attached|"
-    r"list\s+each|answer\s+the\s+following|following\s+questions)\b",
+    r"list\s+each|answer\s+the\s+following|following\s+questions|"
+    r"please\s+answer|for\s+each\s+practice\s+location|as\s+necessary)\b",
     re.I,
 )
 
@@ -496,6 +512,28 @@ def _anchor_from_label(label_text: str, obs: Optional[Observation] = None):
     return None
 
 
+def _line_bands(line: Line) -> List[Tuple[str, float, float]]:
+    """Split a (possibly interleaved) visual line into y-band texts.
+
+    Line clustering can merge two printed rows whose y-ranges overlap, which
+    shuffles words mid-phrase ("Practice make copies of Location pages 6-7 as
+    Information necessary.").  Regrouping tokens into 4pt y-bands restores the
+    original reading order for heading detection.
+    """
+    if not line.tokens:
+        return []
+    bands: Dict[int, List[Token]] = {}
+    for tok in line.tokens:
+        bands.setdefault(round(tok.y0 / 4.0), []).append(tok)
+    out: List[Tuple[str, float, float]] = []
+    for key in sorted(bands):
+        toks = sorted(bands[key], key=lambda t: t.x0)
+        text = " ".join(t.text for t in toks).strip()
+        if text:
+            out.append((text, min(t.y0 for t in toks), min(t.x0 for t in toks)))
+    return out
+
+
 def _segment_locations(doc: Document, observations: List[Observation]) -> "OrderedDict[str, Dict[str, Any]]":
     """Group location-scoped observations into segments using doc-order anchors.
 
@@ -503,31 +541,42 @@ def _segment_locations(doc: Document, observations: List[Observation]) -> "Order
     """
     steps: List[Tuple[int, float, float, int, str, Any]] = []
 
-    # Heading / break events from lines.
+    # Heading / break events from lines (per y-band so interleaved rows are
+    # read as their original printed phrases).
     for page in doc.pages:
         for li, line in enumerate(page.lines):
-            text = line.text.strip()
-            if not text:
-                continue
             matched_heading = False
-            # Instructional sentences that merely mention a section name
-            # ("...submit Attachment F if you have other practice locations.")
-            # are not real headings.
-            if not _HEADING_BOILERPLATE.search(text):
-                for rx, role, numgrp in _HEADING_ANCHORS:
+            for band_text, band_y, band_x in _line_bands(line):
+                text = band_text.strip()
+                if not text:
+                    continue
+                for rx, role, numgrp, fwd_only in _HEADING_ANCHORS:
                     m = rx.search(text)
-                    if m:
-                        num: Optional[int] = None
-                        if numgrp is not None and m.lastindex:
-                            try:
-                                num = int(m.group(numgrp))
-                            except (ValueError, IndexError, TypeError):
-                                num = None
-                        steps.append((page.number, line.y0, line.x0, 0, "heading", (role, num)))
-                        matched_heading = True
+                    if not m:
+                        continue
+                    # Instructional boilerplate BEFORE the match means the
+                    # sentence merely mentions a section name ("...submit
+                    # Attachment F if you have other practice locations.") —
+                    # not a real heading.  A clean prefix keeps the heading
+                    # valid when a parenthetical instruction follows.
+                    if _HEADING_BOILERPLATE.search(text[:m.start()]):
                         break
-            if not matched_heading and (_SECTION_BREAK_RE.match(text) or _ROMAN_BREAK_RE.match(text)):
-                steps.append((page.number, line.y0, line.x0, 0, "break", None))
+                    num: Optional[int] = None
+                    if numgrp is not None and m.lastindex:
+                        try:
+                            num = int(m.group(numgrp))
+                        except (ValueError, IndexError, TypeError):
+                            num = None
+                    steps.append((page.number, band_y, band_x, 0, "heading",
+                                  (role, num, fwd_only)))
+                    matched_heading = True
+                    break
+                if matched_heading:
+                    break
+                if _SECTION_BREAK_RE.match(text) or _ROMAN_BREAK_RE.match(text):
+                    steps.append((page.number, band_y, band_x, 0, "break", None))
+                    matched_heading = True
+                    break
 
     # Observation events (label anchors are resolved during processing).
     for obs in observations:
@@ -554,8 +603,18 @@ def _segment_locations(doc: Document, observations: List[Observation]) -> "Order
     current: Optional[str] = None
     for _pg, _y, _x, _kind_ord, kind, payload in steps:
         if kind == "heading":
-            role, num = payload
-            current = _ensure(role, num)
+            role, num, fwd_only = payload
+            # Specific role headings are authoritative and always switch, so a
+            # shuffled page order still resolves correctly.  Generic headings
+            # (TX "Practice Location Information - continued") move forward
+            # only; numbered segments always switch.
+            if current is None or num is not None or not fwd_only:
+                current = _ensure(role, num)
+            else:
+                new_rank = _role_rank(role)
+                cur_rank = _role_rank(segments[current]["role"])
+                if new_rank > cur_rank:
+                    current = _ensure(role, num)
         elif kind == "break":
             current = None
         else:
@@ -598,15 +657,166 @@ def _pick_best(cands: List[Observation]) -> Optional[Observation]:
         _PICK_METHOD_PREF.get(o.method, 4), -o.confidence, o.page, o.y0, o.x0))
 
 
+# ---------------------------------------------------------------------------
+# Person-name resolution
+# ---------------------------------------------------------------------------
+
+def _name_email_signals(fields: Dict[str, Any]) -> Tuple[str, str]:
+    """Expected (first, last) name from a personal email local-part.
+
+    ``m.ellison@…`` -> ("m", "ellison"); ``office@…`` -> no signal.
+    """
+    email = str(fields.get("email") or "")
+    m = re.search(r"([A-Za-z][A-Za-z.\-_]*)@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", email)
+    if not m:
+        return "", ""
+    parts = [p for p in re.split(r"[._\-]", m.group(1)) if p and not p.isdigit()]
+    if len(parts) >= 2:
+        return parts[0].lower(), parts[-1].lower()
+    if len(parts) == 1 and len(parts[0]) == 1:
+        return parts[0].lower(), ""
+    return "", ""
+
+
+def _parse_combined_sources(by_field: Dict[str, List[Observation]]) -> List[Tuple[int, Dict[str, str]]]:
+    """Parse ``person_name`` observations (running headers, signature lines)."""
+    parsed: List[Tuple[int, Dict[str, str]]] = []
+    for o in by_field.get("person_name", []):
+        p = parse_combined_name(o.value)
+        if p.get("firstName") and p.get("lastName"):
+            parsed.append((o.page, p))
+    parsed.sort(key=lambda pp: (0 if pp[1].get("credentials") else 1, pp[0]))
+    return parsed
+
+
+def _matches_name(value: str, signal: str) -> bool:
+    if not signal or not value:
+        return False
+    v = value.lower().strip(",.")
+    toks = re.split(r"[\s,;]+", v)
+    if signal in toks or v == signal:
+        return True
+    # Single-initial signal ("m.ellison@…" -> "m") matches a first-name token
+    # starting with that initial.
+    if len(signal) == 1 and any(t.startswith(signal) for t in toks if t):
+        return True
+    return False
+
+
+def _select_last(cands: List[Observation], signal: str) -> Optional[Observation]:
+    if not cands:
+        return None
+    if signal:
+        matching = [o for o in cands if _matches_name(o.value, signal)]
+        if matching:
+            # Among signal matches, prefer the authoritative method (a clean
+            # widget/labeled value beats a bled combined-row observation).
+            return _pick_best(matching)
+    return _pick_best(cands)
+
+
+def _select_first(cands: List[Observation], last_chosen: Optional[Observation],
+                  signal: str) -> Optional[Observation]:
+    if not cands:
+        return None
+    pool = cands
+    if last_chosen is not None:
+        # A first name sharing the page of the confirmed last name comes from
+        # the identity block; deep-document names (reference lists) do not.
+        same_page = [o for o in cands if o.page == last_chosen.page]
+        if same_page:
+            pool = same_page
+    if signal:
+        matching = [o for o in pool if _matches_name(o.value, signal)]
+        if matching:
+            return _pick_best(matching)
+    return _pick_best(pool)
+
+
+def _resolve_names(by_field: Dict[str, List[Observation]], fields: Dict[str, Any]) -> None:
+    """Resolve first/last/middle (and degree from credentials) in place.
+
+    Labelled-column observations win, but personal-email and combined-name
+    (signature / running-header) signals filter out contaminants such as
+    reference-list names.  When no labelled columns exist (flattened IL
+    Appendix A/B), the combined-name parse supplies the identity.
+    """
+    first_c = [o for o in by_field.get("first_name", []) if o.value]
+    last_c = [o for o in by_field.get("last_name", []) if o.value]
+    mid_c = [o for o in by_field.get("middle_name", []) if o.value]
+
+    sig_first, sig_last = _name_email_signals(fields)
+    combined = _parse_combined_sources(by_field)
+    comb = combined[0][1] if combined else None
+    # Only comma-structured / credentialed combined-name lines are trusted as
+    # identity signals; bare "Last First Middle" runs are order-ambiguous.
+    if comb and comb.get("reliable"):
+        if not sig_last:
+            sig_last = comb["lastName"].lower()
+        if not sig_first:
+            sig_first = comb["firstName"].lower()
+
+    last_obs = _select_last(last_c, sig_last)
+    # A labelled last name that contradicts the personal-email/signature
+    # signal while a reliable combined-name line matches it is bleed from
+    # another section (e.g. education "Residency") — drop it and let the
+    # combined name fill the field.
+    if (last_obs is not None and comb and comb.get("reliable") and sig_last
+            and not _matches_name(last_obs.value, sig_last)
+            and _matches_name(comb.get("lastName", ""), sig_last)):
+        last_obs = None
+    first_obs = _select_first(first_c, last_obs, sig_first)
+    if first_obs is not None:
+        fields["first_name"] = first_obs.value
+    if last_obs is not None:
+        fields["last_name"] = last_obs.value
+    if mid_c and last_obs is not None:
+        same_page = [o for o in mid_c if o.page == last_obs.page]
+        if same_page:
+            mid_c = same_page
+    mid_obs = _pick_best(mid_c)
+    if mid_obs is not None:
+        fields["middle_name"] = mid_obs.value
+
+    # Fallback to the combined-name parse when labelled columns are absent.
+    if comb and comb.get("reliable"):
+        if first_obs is None and comb.get("firstName"):
+            fields["first_name"] = comb["firstName"]
+        if last_obs is None and comb.get("lastName"):
+            fields["last_name"] = comb["lastName"]
+        if mid_obs is None and comb.get("middleName"):
+            fields["middle_name"] = comb["middleName"]
+        if not fields.get("degree") and comb.get("credentials"):
+            fields["degree"] = comb["credentials"]
+
+
 _LOCATION_OUT_FIELDS = [
     "street", "suite", "city", "state", "zip", "county", "phone", "fax",
     "email", "hours", "group_npi", "tax_id", "practice_name", "office_manager",
-    "billing_contact",
+    "billing_contact", "street_number",
     # questionnaire / billing details, emitted per location only when present
     "accepting_new_patients", "handicap_accessible", "telemedicine",
     "billing_address", "billing_city", "billing_state", "billing_zip",
     "billing_phone", "billing_fax", "billing_email",
 ]
+
+
+def _fold_street_number(loc: Dict[str, Any]) -> None:
+    """Prepend the CAQH-style NUMBER column ("1200") to the STREET column."""
+    num = loc.pop("street_number", None)
+    if num and loc.get("street") and not str(loc["street"]).startswith(str(num)):
+        loc["street"] = f"{num} {loc['street']}"
+
+
+def _pick_in_segment(cands: List[Observation]) -> Optional[Observation]:
+    """Pick a location value: earliest page in the segment wins, then method
+    preference.  Location data follows its anchor heading, so a later section
+    with inline values (work-history "ADDRESS" rows) must not override the
+    location block that opened the segment."""
+    if not cands:
+        return None
+    return min(cands, key=lambda o: (
+        o.page, _PICK_METHOD_PREF.get(o.method, 4), -o.confidence, o.y0, o.x0))
 
 
 def _build_location(key: str, seg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -621,12 +831,18 @@ def _build_location(key: str, seg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     has_data = False
     confs: List[float] = []
     for field in _LOCATION_OUT_FIELDS:
-        best = _pick_best(by_field.get(field, []))
+        best = _pick_in_segment(by_field.get(field, []))
         if best is not None and best.value:
             loc[field] = best.value
             has_data = True
             confs.append(best.confidence)
     if not has_data:
+        return None
+    _fold_street_number(loc)
+    # Require a real address core so "N/A" fragments and heading bleed never
+    # become locations of their own.
+    core = loc.get("street") or loc.get("city") or (loc.get("state") and loc.get("zip"))
+    if not core:
         return None
     loc["group_npis"] = [loc["group_npi"]] if loc.get("group_npi") else []
     loc["confidence"] = round(sum(confs) / len(confs), 3) if confs else 0.8
@@ -648,7 +864,7 @@ _GLOBAL_FIELDS = [
     "board_name", "board_expiration_date",
     "practice_name", "group_name_tax", "group_corporate_name",
     "office_manager", "billing_contact",
-    "email", "phone", "fax", "website",
+    "email", "phone", "fax", "website", "person_name",
     "accepting_new_patients",
     "handicap_accessible", "accessibility_features",
     "parking_accessible", "entrance_accessible", "restroom_accessible",
@@ -670,6 +886,10 @@ def _build_global_fields(observations: List[Observation], locations: List[Dict[s
         best = _pick_best(by_field.get(field, []))
         if best is not None and best.value:
             fields[field] = best.value
+
+    # Resolve the person identity robustly (labels + email/combined-name
+    # signals) before composing display names.
+    _resolve_names(by_field, fields)
 
     # Compose names (display name is First + Last, matching the legacy output;
     # middle/suffix remain separate fields).
@@ -891,6 +1111,20 @@ def _extract_nh(doc: Document, observations: List[Observation],
 # CAQH Provider Application extractor (43 pages, comb-row layout)
 # ---------------------------------------------------------------------------
 
+def _top_section_no(page: PageData, max_y: float = 150.0) -> Optional[int]:
+    """Section number from a page-top heading line, if any."""
+    for line in page.lines:
+        if line.y0 > max_y:
+            break
+        m = re.match(r"\s*section\s+(\d+)", line.text, re.I)
+        if m:
+            try:
+                return int(m.group(1))
+            except ValueError:
+                return None
+    return None
+
+
 def _caqh_section_pages(doc: Document) -> Dict[str, Any]:
     """Compute CAQH section page groups from heading lines (no absolute pages)."""
     sec4_start: Optional[int] = None
@@ -908,27 +1142,29 @@ def _caqh_section_pages(doc: Document) -> Dict[str, Any]:
     total = len(doc.pages)
     personal_pages = set(range(1, sec4_start)) if sec4_start else set(range(1, total + 1))
 
-    # Section 4 primary pages: from sec4_start up to the first supplemental page
-    # (or a later non-Section-4 heading page).
+    # Section 4 primary pages: walk from sec4_start while the page-top heading
+    # is Section 4 (or absent, for continuation pages); stop at any other
+    # section or at the first supplemental bundle.
     sec4_primary: set = set()
     if sec4_start:
-        limit = supp_starts[0] if supp_starts else total + 1
-        for p in range(sec4_start, limit):
-            page = doc.pages[p - 1]
-            has_s4 = any(re.search(r"section\s+4\b", ln.text, re.I) for ln in page.lines)
-            has_other = any(re.search(r"section\s+(?!4\b)\d+\b", ln.text, re.I) for ln in page.lines)
-            if has_s4 and not has_other:
-                sec4_primary.add(p)
-            elif not has_other and p > sec4_start:
-                # continuation pages with only a running header
-                sec4_primary.add(p)
-            if has_other:
+        stop = supp_starts[0] if supp_starts else total + 1
+        for p in range(sec4_start, stop):
+            top = _top_section_no(doc.pages[p - 1])
+            if top is not None and top != 4:
                 break
+            sec4_primary.add(p)
 
-    # Supplemental bundles grouped by "Page 1 of 5" starts.
+    # Supplemental bundles: each starts at a "Page 1 of 5" heading and runs
+    # until the next bundle / a non-Section-4 page-top heading.
     bundles: List[Dict[str, Any]] = []
     for i, start in enumerate(supp_starts):
-        end = supp_starts[i + 1] - 1 if i + 1 < len(supp_starts) else total
+        next_start = supp_starts[i + 1] if i + 1 < len(supp_starts) else total + 1
+        end = start
+        for p in range(start, min(next_start, total + 1)):
+            top = _top_section_no(doc.pages[p - 1])
+            if top is not None and top != 4:
+                break
+            end = p
         bundles.append({"start": start, "end": end, "pages": set(range(start, end + 1))})
 
     return {
@@ -969,37 +1205,83 @@ def _extract_caqh(doc: Document, observations: List[Observation],
                 return o.value
         return None
 
-    # --- Person name (comb-above with first/last row swap) ---
-    fn = _above_val("first_name", personal_pages) or _above_val("first_name")
-    ln = _above_val("last_name", personal_pages) or _above_val("last_name")
-    mn = _above_val("middle_name", personal_pages) or _above_val("middle_name")
-    ofn = _above_val("other_first_name", personal_pages) or _above_val("other_first_name")
-    oln = _above_val("other_last_name", personal_pages) or _above_val("other_last_name")
-    omn = _above_val("other_middle_name", personal_pages) or _above_val("other_middle_name")
+    def _caqh_val(f: str, pages: Optional[set] = None) -> Optional[str]:
+        """CAQH value across fill styles.
 
-    first_name = ln if fn is not None else (fn or "")
-    last_name = fn if fn is not None else (ln or "")
+        1. widget-sourced ``above`` — the half-filled comb layout;
+        2. same-line — flattened fillers type the value inline with the
+           caption (comb characters rendered on the caption row);
+        3. non-printed ``above`` — scanned/OCR fills;
+        4. any ``above``.
+        """
+        L = by_field.get(f, [])
+        if pages is not None:
+            L = [o for o in L if o.page in pages]
+        for o in L:
+            if o.method == "above" and o.source == "widget":
+                return o.value
+        for o in L:
+            if o.method in ("same_line", "widget_hint"):
+                return o.value
+        for o in L:
+            if o.method == "above" and o.source != "text":
+                return o.value
+        for o in L:
+            if o.method == "above":
+                return o.value
+        return None
+
+    # --- Person name (comb-above rows) ---
+    fn = _caqh_val("first_name", personal_pages) or _caqh_val("first_name")
+    ln = _caqh_val("last_name", personal_pages) or _caqh_val("last_name")
+    mn = _caqh_val("middle_name", personal_pages) or _caqh_val("middle_name")
+    ofn = _caqh_val("other_first_name", personal_pages) or _caqh_val("other_first_name")
+    oln = _caqh_val("other_last_name", personal_pages) or _caqh_val("other_last_name")
+    omn = _caqh_val("other_middle_name", personal_pages) or _caqh_val("other_middle_name")
+
+    # Alignment: legacy half-filled CAQH renders comb values shifted one row
+    # (the row above LAST NAME holds the FIRST name), while flattened fillers
+    # align them correctly.  Personal-email / combined-name (signature) signals
+    # decide; with no signal the legacy swap is kept.
+    email_val = (_first_same_line(by_field, "email")
+                 or _above_val("email", personal_pages) or _above_val("email"))
+    sig_first, sig_last = _name_email_signals({"email": email_val or ""})
+    combined = _parse_combined_sources(by_field)
+    if combined and combined[0][1].get("reliable") and not sig_last:
+        sig_last = combined[0][1]["lastName"].lower()
+
+    if sig_last and ln is not None and _matches_name(ln, sig_last):
+        first_name, last_name = (fn or ""), ln            # aligned
+    elif sig_last and fn is not None and _matches_name(fn, sig_last):
+        first_name, last_name = (ln or ""), fn            # shifted -> swap
+    else:
+        first_name = ln if fn is not None else (fn or "")  # legacy default
+        last_name = fn if fn is not None else (ln or "")
     other_first_name = oln if ofn is not None else (ofn or "")
     other_last_name = ofn if ofn is not None else (oln or "")
     middle_name = mn if mn is not None else (omn or "")
     other_middle_name = omn or ""
 
-    # --- IDs / demographics (above observations, personal section) ---
-    caqh_id = _above_val("caqh_id", personal_pages) or _above_val("caqh_id")
-    ssn = _above_val("ssn", personal_pages) or _above_val("ssn")
-    individual_npi = _above_val("individual_npi", personal_pages) or _above_val("individual_npi")
-    group_npi = _above_val("group_npi", personal_pages) or _above_val("group_npi")
-    degree = _above_val("degree", personal_pages) or _above_val("degree")
+    # --- IDs / demographics (personal section; comb/inline/above fills) ---
+    caqh_id = _caqh_val("caqh_id", personal_pages) or _caqh_val("caqh_id")
+    ssn = _caqh_val("ssn", personal_pages) or _caqh_val("ssn")
+    individual_npi = _caqh_val("individual_npi", personal_pages) or _caqh_val("individual_npi")
+    group_npi = _caqh_val("group_npi", personal_pages) or _caqh_val("group_npi")
+    degree = _caqh_val("degree", personal_pages) or _caqh_val("degree")
     if not degree:
         degree = _first_same_line(by_field, "degree")
-    gender = _above_val("gender", personal_pages) or _above_val("gender")
-    dob = _above_val("dob", personal_pages) or _above_val("dob")
-    primary_specialty = _above_val("primary_specialty", personal_pages) or _above_val("primary_specialty")
-    secondary_specialty = _above_val("secondary_specialty", personal_pages) or _above_val("secondary_specialty")
-    specialty = _above_val("specialty", personal_pages) or _above_val("specialty")
-    taxonomy = _above_val("taxonomy", personal_pages) or _above_val("taxonomy")
-    board_name = _above_val("board_name", personal_pages) or _above_val("board_name")
-    board_expiration = _above_val("board_expiration_date", personal_pages) or _above_val("board_expiration_date")
+    gender = _caqh_val("gender", personal_pages) or _caqh_val("gender")
+    dob = _caqh_val("dob", personal_pages) or _caqh_val("dob")
+    primary_specialty = _caqh_val("primary_specialty", personal_pages) or _caqh_val("primary_specialty")
+    secondary_specialty = _caqh_val("secondary_specialty", personal_pages) or _caqh_val("secondary_specialty")
+    specialty = _caqh_val("specialty", personal_pages) or _caqh_val("specialty")
+    taxonomy = _caqh_val("taxonomy", personal_pages) or _caqh_val("taxonomy")
+    board_name = _caqh_val("board_name", personal_pages) or _caqh_val("board_name")
+    board_expiration = _caqh_val("board_expiration_date", personal_pages) or _caqh_val("board_expiration_date")
+    dea_number = _caqh_val("dea_number", personal_pages) or _caqh_val("dea_number")
+    medicaid_id = _caqh_val("medicaid_id", personal_pages) or _caqh_val("medicaid_id")
+    medicare_id = _caqh_val("medicare_id", personal_pages) or _caqh_val("medicare_id")
+    upin = _caqh_val("upin", personal_pages) or _caqh_val("upin")
 
     fields: Dict[str, Any] = {
         "first_name": first_name or "",
@@ -1009,10 +1291,15 @@ def _extract_caqh(doc: Document, observations: List[Observation],
         "other_last_name": other_last_name or "",
         "other_middle_name": other_middle_name or "",
         "suffix": _above_val("suffix", personal_pages) or "",
+        "email": email_val or "",
         "caqh_id": caqh_id,
         "ssn": ssn,
         "individual_npi": individual_npi,
         "group_npi": group_npi,
+        "dea_number": dea_number,
+        "medicaid_id": medicaid_id,
+        "medicare_id": medicare_id,
+        "upin": upin,
         "dob": dob,
         "gender": gender,
         "degree": degree,
@@ -1048,14 +1335,14 @@ def _extract_caqh(doc: Document, observations: List[Observation],
 
     # --- Section 4 primary practice location ---
     if sec4_pages:
-        prim = _build_caqh_location("primary", None, sec4_pages, by_field, _above_val_pg)
+        prim = _build_caqh_location("primary", None, sec4_pages, by_field, _caqh_val)
         if prim:
             locations.append(prim)
 
     # --- Supplemental LOCATION # bundles ---
     for bundle in sec["supp_bundles"]:
         loc_num = _bundle_location_number(bundle["pages"], observations)
-        loc = _build_caqh_location("additional", loc_num, bundle["pages"], by_field, _above_val_pg)
+        loc = _build_caqh_location("additional", loc_num, bundle["pages"], by_field, _caqh_val)
         if loc:
             loc["location_number"] = loc_num
             locations.append(loc)
@@ -1085,29 +1372,37 @@ def _bundle_location_number(pages: set, observations: List[Observation]) -> Opti
 
 def _build_caqh_location(role: str, number: Optional[int], pages: set,
                          by_field: Dict[str, List[Observation]],
-                         _above_val_pg) -> Optional[Dict[str, Any]]:
+                         pick) -> Optional[Dict[str, Any]]:
     loc: Dict[str, Any] = {"role": role, "location_number": number, "pages": sorted(pages)}
     mapping = {
         "practice_name": "practice_name",
-        "street": "street", "suite": "suite", "city": "city", "state": "state",
+        "street": "street", "street_number": "street_number",
+        "suite": "suite", "city": "city", "state": "state",
         "zip": "zip", "phone": "phone", "fax": "fax", "email": "email",
         "hours": "hours", "group_npi": "group_npi",
         "office_manager": "office_manager", "billing_contact": "billing_contact",
+        "accepting_new_patients": "accepting_new_patients",
+        "handicap_accessible": "handicap_accessible",
     }
     has_data = False
     for field, out_key in mapping.items():
-        v = _above_val_pg(field, pages)
+        v = pick(field, pages)
         if v:
             loc[out_key] = v
             has_data = True
     # Tax id: primary/individual/group tax id labels in this bundle.
     for tf in ("primary_tax_id", "tax_id", "individual_tax_id", "group_tax_id"):
-        v = _above_val_pg(tf, pages)
+        v = pick(tf, pages)
         if v:
             loc["tax_id"] = v
             has_data = True
             break
     if not has_data:
+        return None
+    _fold_street_number(loc)
+    # Require a real address core (see _build_location).
+    core = loc.get("street") or loc.get("city") or (loc.get("state") and loc.get("zip"))
+    if not core:
         return None
     loc["group_npis"] = [loc["group_npi"]] if loc.get("group_npi") else []
     loc["confidence"] = 0.9

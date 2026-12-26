@@ -146,9 +146,11 @@ def _build_provider_info(resolved: dict) -> dict:
 
     if primary and _has_location_data(primary):
         info["primary_location"] = primary
+        # The primary location's contact details win over any global pick
+        # (home phones / credentialing contacts must not shadow the office).
         for k in ("street", "suite", "city", "state", "zip", "county",
                   "phone", "fax", "email", "office_manager", "billing_contact"):
-            if not info.get(k) and primary.get(k):
+            if primary.get(k):
                 info[k] = primary[k]
     if secondary:
         info["secondary_locations"] = [l for l in secondary if _has_location_data(l)]

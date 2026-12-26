@@ -158,7 +158,7 @@ Tax-ID resolution + provider summary → server merge → UI / exports
 
 ## Known limitations
 
-- **Widget-less paper forms** (NJ MC-5/MC-6, NC, MS) have no AcroForm signal, so a *blank* upload can still surface a few printed instruction fragments in secondary fields (e.g. specialty/board captions). Filled copies (scanned → OCR, or digitally typed) extract normally, and fake person-names are suppressed.
+- **Widget-less paper forms** — the printable CAQH Std. App., NJ MC-5/MC-6, NC and MS — have no AcroForm signal, so a *blank* upload can still surface printed instruction fragments (and occasionally a placeholder "name"). Filled copies — scanned (→ OCR) or digitally typed — extract normally. The fillable AcroForm versions (CAQH widget application, TX, LA, OK, OR, IL, KY, NH) extract clean when blank.
 - **Handwritten OCR** quality is inherently limited; low-confidence values are surfaced with evidence rather than forced.
 - Detection confidence reflects printed-text markers; a heavily altered form may need a manual `formType`.
 

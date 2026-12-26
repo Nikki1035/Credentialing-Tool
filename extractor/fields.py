@@ -215,7 +215,7 @@ def _clean_name_value(raw: str, field: str, trust: bool = False) -> str:
         if any(w.strip(".,;:").lower() in _HEADING_WORDS for w in s.split()):
             return ""
         # Reject instruction fragments containing function words.
-        if any(w.strip(".,;:") in _NAME_STOPWORDS for w in s.split()):
+        if any(w.strip(".,;:").lower() in _NAME_STOPWORDS for w in s.split()):
             return ""
     words = s.split()
     max_words = 1 if field == "middle_name" else 4

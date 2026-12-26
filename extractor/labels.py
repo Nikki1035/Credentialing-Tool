@@ -32,16 +32,24 @@ FIELD_PATTERNS: dict[str, list[str]] = {
         r"\bProvider(?:'s)?\s+First\s+Name" + _OPT,
         r"\bPhysician(?:'s)?\s+First\s+Name" + _OPT,
         r"\bPractitioner(?:'s)?\s+First\s+Name" + _OPT,
-        # Column caption style ("LAST NAME   FIRST   MIDDLE (JR., SR., ETC.)").
-        r"\bFirst\b(?=\s+(?:MIDDLE|Middle\b|LAST|Last\b)|$)",
+        # Column caption style ("LAST NAME   FIRST   MIDDLE (JR., SR., ETC.)");
+        # a trailing colon is allowed ("First:" on scanned applications), and
+        # the colon form may be followed by another column caption on the
+        # same joined line ("First: Middle:").
+        r"\bFirst\b(?=\s+(?:MIDDLE|Middle\b|LAST|Last\b)"
+        r"|\s*[:#]?\s*(?=(?:MIDDLE|Middle\b|LAST|Last\b)\b|$))",
         r"\(\s*First(?:\s+Name)?\s*\)",
         r"\bFirstName\b",
     ],
     "middle_name": [
         r"\bMiddle\s+(?:Name|Initial)\b(?:\s*\([^)]{0,30}\))?" + _OPT,
         r"\bM\.\s*I\.?" + _OPT,
-        # Column caption style ("LAST NAME   FIRST   MIDDLE (JR., SR., ETC.)").
-        r"\bMiddle\b(?=\s*(?:\(|Name|Initial|$))",
+        # Column caption style ("LAST NAME   FIRST   MIDDLE (JR., SR., ETC.)");
+        # a trailing colon is allowed ("Middle:" on scanned applications), and
+        # the colon form may be followed by the "Last" caption on the same
+        # joined line ("Middle: Last:").
+        r"\bMiddle\b(?=\s*[:#]?\s*(?:\(|Name|Initial)"
+        r"|\s*[:#]?\s*(?=(?:LAST|Last\b)\b|$))",
         r"\(\s*(?:Middle(?:\s+Name)?|MI)\s*\)",
         r"\bMiddleName\b",
     ],

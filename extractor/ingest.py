@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import sys
+from difflib import SequenceMatcher
 from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -227,16 +228,48 @@ def _token_bbox(t: Token) -> tuple[float, float, float, float]:
     return (t.x0, t.y0, t.x1, t.y1)
 
 
-def _overlaps_any(candidate: Token, others: list[Token],
-                  threshold: float = 0.28) -> bool:
-    for o in others:
-        if _iou(_token_bbox(candidate), _token_bbox(o)) >= threshold:
+def _norm_dup_key(s: str) -> str:
+    """Alphanumeric-only lowercase key for same-word copy detection."""
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def _is_native_copy(tok: Token, native_tokens: list[Token],
+                    threshold: float = 0.28) -> bool:
+    """True when ``tok`` is an OCR re-read of an overlapping native token.
+
+    Spatial overlap alone is NOT enough on cramped forms: a caption OCR'd
+    just above a typed value (e.g. "Middle:" sitting over "Renee" on a
+    scanned-and-typed application) overlaps the native box but is a
+    DIFFERENT word, and dropping it would leave the caption without its
+    value column.  Only treat the OCR token as a duplicate when the text
+    also looks like the same word: equal, substring (one box merged or
+    split differently), or high similarity (OCR misread of the same word).
+    """
+    tn = _norm_dup_key(tok.text)
+    if not tn:
+        return False
+    tb = _token_bbox(tok)
+    for o in native_tokens:
+        ob = _token_bbox(o)
+        iou = _iou(tb, ob)
+        if iou < threshold:
+            # centre inside expanded native box (catches OCR boxes that are
+            # much larger than native words, e.g. one token spanning several)
+            if not (o.x0 - 1 <= tok.cx <= o.x1 + 1 and o.y0 - 1 <= tok.cy <= o.y1 + 1):
+                continue
+            if iou < 0.12:
+                continue
+        on = _norm_dup_key(o.text)
+        if not on:
+            continue
+        if on == tn:
             return True
-        # centre inside expanded native box (catches OCR boxes that are much
-        # larger than native words, e.g. one OCR token spanning several words)
-        if o.x0 - 1 <= candidate.cx <= o.x1 + 1 and o.y0 - 1 <= candidate.cy <= o.y1 + 1:
-            if _iou(_token_bbox(candidate), _token_bbox(o)) >= 0.12:
-                return True
+        if len(tn) >= 3 and tn in on:
+            return True
+        if len(on) >= 3 and on in tn:
+            return True
+        if min(len(tn), len(on)) >= 4 and SequenceMatcher(None, tn, on).ratio() >= 0.72:
+            return True
     return False
 
 
@@ -445,10 +478,13 @@ def extract_pdf_pages(data: bytes, filename: str) -> Document:
                 words = _run_tesseract_tsv(gray, psm=6, min_conf=18.0)
                 ocr_tokens = _tokens_from_tsv(words, scale, scale, page_no, "ocr")
                 if has_native and native_tokens:
-                    # Native labels are crisp; drop OCR copies of printed text.
+                    # Native text is crisp; drop OCR re-reads of it — but only
+                    # when the text matches too.  A caption overlapping a typed
+                    # value ("Middle:" over "Renee") is a different word and
+                    # must survive so it can still anchor its value column.
                     ocr_tokens = [
                         t for t in ocr_tokens
-                        if not _overlaps_any(t, native_tokens, threshold=0.24)
+                        if not _is_native_copy(t, native_tokens, threshold=0.24)
                     ]
                 # 2) Coloured-ink-only pass for overlay scans that have a native
                 #    label layer (typed form + scanned/handwritten answers).
@@ -464,7 +500,7 @@ def extract_pdf_pages(data: bytes, filename: str) -> Document:
                         )
                         filtered: list[Token] = []
                         for t in ink_tokens:
-                            if _overlaps_any(t, native_tokens, threshold=0.22):
+                            if _is_native_copy(t, native_tokens, threshold=0.22):
                                 continue
                             # Discard punctuation-only / low-information noise.
                             if not re.search(r"[A-Za-z0-9]", t.text):

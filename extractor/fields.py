@@ -262,6 +262,10 @@ def _valid_id_text(raw: str, *, max_len: int = 30) -> str:
             return ""
         if len(words) > 3:
             return ""
+        # Never glue a placeholder answer onto an id ("N/A 06/30/2027 X"
+        # must not become "N/A06/30/2027X").
+        if any(w.strip(".,-:").upper() in {"N/A", "NA", "NONE", "NULL"} for w in words):
+            return ""
         s = "".join(words)
     s = s.strip(".,;:-/")
     s = re.sub(r"^(?:no\.?|number|#)\s*[:#]?\s*", "", s, flags=re.IGNORECASE)
@@ -295,6 +299,10 @@ def _clean_city_county(raw: str) -> str:
                      "suite", "street", "number", "building", "apt", "unit", "po"}:
         return ""
     if s.lower() in _CAPTION_WORDS:
+        return ""
+    # Placeholder answers and printed option text ("None - no accreditations
+    # listed", "Decline to state") are not place names.
+    if _is_placeholder(s) or re.search(r"\bdecline\s+to\b", s, re.I):
         return ""
     # Role / form-vocabulary words are never place names — catches caption and
     # signature-block bleed ("Administrator Sarah Bennett", "Restrictions").
@@ -528,6 +536,9 @@ def _clean_specialty(raw: str) -> str:
     code = _TAXONOMY_RE.search(s.upper())
     if code:
         s = (s[:code.start()] + " " + s[code.end():]).strip(" ,;-")
+    # Printed option text bleeds in ("Family Medicine Decline to state"); the
+    # typed answer always precedes the option list.
+    s = re.sub(r"\bDecline\s+to\b.*$", "", s, flags=re.I).strip(" ,;-")
     if not s:
         return ""
     if _has_boilerplate(s):
@@ -1103,7 +1114,8 @@ def _caption_rows(doc: Document) -> set[tuple[int, int]]:
 def _column_candidates(hit: _LabelHit, lines: list[Line], col_x0: float, col_x1: float,
                        above: bool, window: float = 60.0,
                        next_x0: Optional[float] = None,
-                       caption_rows: Optional[set] = None) -> list[tuple[float, str, list[Token]]]:
+                       caption_rows: Optional[set] = None,
+                       table_state_row: bool = False) -> list[tuple[float, str, list[Token]]]:
     """Find positioned tokens in the same column directly above/below a label.
 
     Token-level vertical tests (rather than whole-line y0/y1) matter because
@@ -1123,6 +1135,14 @@ def _column_candidates(hit: _LabelHit, lines: list[Line], col_x0: float, col_x1:
         # Caption rows (2+ column captions) are not value sources.
         if caption_rows and (other.page, other.number) in caption_rows:
             continue
+        if table_state_row:
+            # Multi-state license table rows start with the state code
+            # ("NC  Ne  2019-047382  03/14/2027") — those are other-state
+            # licenses, never the primary license_number value.
+            first_tok = min(other.tokens, key=lambda t: t.x0) if other.tokens else None
+            if first_tok is not None and re.fullmatch(r"[A-Za-z]{2}", first_tok.text) \
+                    and first_tok.text.upper() in US_STATES:
+                continue
         eligible: list[Token] = []
         for tok in other.tokens:
             if above:
@@ -1325,6 +1345,13 @@ def _hint_observations(doc: Document, trust_hints: str = "person") -> list[Obser
 # Main extraction entry point
 # ---------------------------------------------------------------------------
 
+# Fields whose value may be typed into a box to the LEFT of the caption on
+# scanned forms (value-before-caption layout).
+_ID_VALUE_FIELDS = {"license_number", "dea_number", "ssn", "caqh_id",
+                    "individual_npi", "group_npi", "medicare_id", "medicaid_id",
+                    "upin", "tax_id"}
+
+
 def extract_observations(doc: Document, trust_hints: str = "person") -> list[Observation]:
     """Extract all valid label-anchored observations from a Document.
 
@@ -1382,8 +1409,53 @@ def extract_observations(doc: Document, trust_hints: str = "person") -> list[Obs
                         conf -= 0.12
                     obs = _make_observation(field, raw, page.number, "same_line",
                                             label_text, src, bbox, conf, li)
+                    if obs is None and contributors and field in {"phone", "fax",
+                                                                  "billing_phone",
+                                                                  "billing_fax"}:
+                        # The sliced raw string can be polluted by interleaved
+                        # OCR noise ("(217) "B55- 555-0142").  Retry with only
+                        # the native-text tokens of the same span: typed values
+                        # are clean and the noise tokens drop out.
+                        nat = sorted((t for t in contributors if t.source == "text"),
+                                     key=lambda t: t.x0)
+                        if nat:
+                            alt = " ".join(t.text for t in nat)
+                            if alt.strip() and alt.strip() != raw.strip():
+                                obs = _make_observation(
+                                    field, alt, page.number, "same_line",
+                                    label_text, "text",
+                                    (min(t.x0 for t in nat), min(t.y0 for t in nat),
+                                     max(t.x1 for t in nat), max(t.y1 for t in nat)),
+                                    _source_base("text", 100.0, "same_line"), li)
                     if obs:
                         observations.append(obs)
+
+                # Value-before-caption layout: scanned forms type the ID into
+                # a box to the LEFT of its caption ("18472  Mississippi State
+                # Medical License Number:").  Only for ID fields, and only
+                # when a native, ID-shaped leading token precedes every
+                # caption hit on the row with no other ID caption in between.
+                if field in _ID_VALUE_FIELDS and line.tokens:
+                    first_hit_x0 = min(h.x0 for h in hits)
+                    leading = min(line.tokens, key=lambda t: t.x0)
+                    id_between = any(h2.field in _ID_VALUE_FIELDS
+                                     and h2.x0 >= leading.x1 - 2 and h2.x0 < hit.x0
+                                     for h2 in hits)
+                    if (not id_between and leading.source == "text"
+                            and leading.x1 <= first_hit_x0 + 2
+                            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.\-/]{2,19}",
+                                             leading.text)
+                            and re.search(r"\d", leading.text)
+                            and not re.fullmatch(r"\d{1,2}[/\-]\d{1,2}[/\-]\d{2,4}",
+                                                 leading.text)):
+                        obs = _make_observation(field, leading.text, page.number,
+                                                "same_line", label_text, "text",
+                                                (leading.x0, leading.y0, leading.x1,
+                                                 leading.y1),
+                                                _source_base("text", 100.0, "same_line"),
+                                                li)
+                        if obs:
+                            observations.append(obs)
 
                 # ---------------- above / below caption values ----------------
                 # Column runs from the label's left edge to the next label on
@@ -1397,10 +1469,15 @@ def extract_observations(doc: Document, trust_hints: str = "person") -> list[Obs
                     col_x1 = min(page.width - 12.0, col_x0 + 180.0)
 
                 next_x0 = hits[hi + 1].x0 if hi + 1 < len(hits) else None
+                # A license caption sharing its header row with a state column
+                # anchors a multi-state license table, not the home license.
+                table_state = (field == "license_number"
+                               and any(h.field in ("state", "license_state") for h in hits))
                 for above in (True, False):
                     method = "above" if above else "below"
                     neighbors = _column_candidates(hit, lines, col_x0, col_x1, above=above,
-                                                  next_x0=next_x0, caption_rows=cap_rows)
+                                                  next_x0=next_x0, caption_rows=cap_rows,
+                                                  table_state_row=table_state)
                     for rank, (gap, raw_val, chosen) in enumerate(neighbors):
                         src = _dominant_source(chosen)
                         avg_conf = sum(t.conf for t in chosen) / len(chosen)

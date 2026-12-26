@@ -128,7 +128,21 @@ Reference documents return `status: "reference"`, `formType.kind: "reference"`, 
 
 ### Provider output contract
 
-`provider` contains only the agreed field set (identity, NPIs, specialties/board, license, demographics, locations, contact, `tax_id`/`caqh_id`/`dea_number`, practice name, alias/other names, handicap-accessibility flags, telemedicine/teledentistry availability, billing address). Removed fields (`individual_tax_id`, `group_tax_id`, `primary_tax_id`, `upin`, `group_number`, `group_corporate_name`, `billing_company`, `department_name`, `check_payable_to`, `building_name`, `home_*`, telemedicine hours/consent/platform/capabilities) are **not** emitted.
+`provider` contains the agreed field set:
+
+- **Identity** — `provider_name`/`full_name`, `first_name`, `last_name`, `middle_name`, `suffix`, `degree`, `dob`, `ssn`, `gender`
+- **Identifiers** — `individual_npi`, `group_npi`, `npi`, `caqh_id`, `dea_number`, `license_number`, `license_state`, `license_expiration_date`
+- **Specialties / board** — `primary_specialty`, `secondary_specialty`, `specialty`, `taxonomy`, `board_name`, `board_expiration_date`
+- **Practice** — `practice_name`, `group_name_tax`, `group_corporate_name` (group/business name)
+- **Alias** — `alias_name`, `aka`, `other_first_name`, `other_last_name`, `other_middle_name`
+- **Contact** — `phone`, `fax`, `email`, `office_manager`, `billing_contact`, `website`
+- **Questionnaire flags** — `accepting_new_patients`, `handicap_accessible` (+ accessibility feature flags), `telemedicine`, `teledentistry`
+- **Billing** — `billing_address`, `billing_city`, `billing_state`, `billing_zip`, `billing_phone`, `billing_fax`, `billing_email`, `w9_*`
+- **Locations** — `primary_location`, `secondary_locations`, `covering_locations`, and flat `street`/`suite`/`city`/`state`/`zip`/`county`
+
+Each **location** carries its own `tax_id`, `group_npi`, address, `phone`/`fax`/`email`, `hours`, `practice_name` (location/group name), `office_manager`, and — when the form scopes them per location — `accepting_new_patients`, `handicap_accessible`, `telemedicine`, and billing fields. Optional per-location values are emitted **only when present** (blank ones are omitted, never fabricated).
+
+Previously-removed fields (`individual_tax_id`, `group_tax_id`, `primary_tax_id`, `upin`, `group_number`, `billing_company`, `department_name`, `check_payable_to`, `building_name`, `home_*`, telemedicine hours/consent/platform/capabilities) remain **out** of the output.
 
 ---
 

@@ -76,6 +76,7 @@ def _build_form_type_chooser() -> dict:
 _PROVIDER_FIELDS = [
     # Identity
     "provider_name", "first_name", "last_name", "middle_name", "full_name",
+    "degree",
     # NPIs
     "individual_npi", "group_npi", "npi", "npi_1",
     # Specialties / board
@@ -85,6 +86,8 @@ _PROVIDER_FIELDS = [
     "license_number", "license_state", "license_expiration_date",
     # Demographics
     "dob", "ssn", "gender",
+    # Questionnaire flags
+    "accepting_new_patients",
     # Primary location (flat) + nested location containers
     "primary_location", "street", "suite", "city", "state", "zip", "county",
     "secondary_location", "secondary_locations", "covering_locations", "taxonomy",
@@ -93,7 +96,7 @@ _PROVIDER_FIELDS = [
     # IDs
     "tax_id", "caqh_id", "dea_number",
     # Practice
-    "practice_name", "group_name_tax",
+    "practice_name", "group_name_tax", "group_corporate_name",
     # Alias / AKA / other names
     "alias_name", "aka", "other_first_name", "other_last_name",
     "other_middle_name", "suffix",
@@ -105,14 +108,16 @@ _PROVIDER_FIELDS = [
     "telemedicine", "teledentistry",
     # Billing address
     "billing_address", "billing_address_line2", "billing_city", "billing_state",
-    "billing_zip", "billing_country", "billing_phone", "billing_email",
-    "billing_contact_title", "w9_billing_address", "w9_name",
+    "billing_zip", "billing_country", "billing_phone", "billing_fax",
+    "billing_email", "billing_contact_title", "w9_billing_address", "w9_name",
 ]
 
 _LOCATION_VALUE_KEYS = [
     "street", "suite", "city", "state", "zip", "county", "phone", "fax",
     "email", "hours", "group_npi", "tax_id", "practice_name", "office_manager",
-    "billing_contact",
+    "billing_contact", "accepting_new_patients", "handicap_accessible",
+    "telemedicine", "billing_address", "billing_city", "billing_state",
+    "billing_zip", "billing_phone", "billing_fax", "billing_email",
 ]
 
 

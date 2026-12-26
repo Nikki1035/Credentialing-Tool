@@ -421,6 +421,10 @@ _LOC_FIELDS = {
     "email", "hours", "group_npi", "tax_id", "practice_name", "office_manager",
     "billing_contact", "back_office_phone", "site_specific_medicaid",
     "location_number", "group_name_tax", "group_number",
+    # per-location questionnaire / billing details (kept only when present)
+    "accepting_new_patients", "handicap_accessible", "telemedicine",
+    "billing_address", "billing_city", "billing_state", "billing_zip",
+    "billing_phone", "billing_fax", "billing_email",
 }
 
 # Heading-line anchors: (regex, role, number-group).  ``number`` None means the
@@ -598,6 +602,10 @@ _LOCATION_OUT_FIELDS = [
     "street", "suite", "city", "state", "zip", "county", "phone", "fax",
     "email", "hours", "group_npi", "tax_id", "practice_name", "office_manager",
     "billing_contact",
+    # questionnaire / billing details, emitted per location only when present
+    "accepting_new_patients", "handicap_accessible", "telemedicine",
+    "billing_address", "billing_city", "billing_state", "billing_zip",
+    "billing_phone", "billing_fax", "billing_email",
 ]
 
 
@@ -641,13 +649,14 @@ _GLOBAL_FIELDS = [
     "practice_name", "group_name_tax", "group_corporate_name",
     "office_manager", "billing_contact",
     "email", "phone", "fax", "website",
+    "accepting_new_patients",
     "handicap_accessible", "accessibility_features",
     "parking_accessible", "entrance_accessible", "restroom_accessible",
     "exam_room_accessible", "elevator_accessible", "ramp_accessible",
     "telemedicine", "teledentistry",
     "billing_address", "billing_address_line2", "billing_city", "billing_state",
-    "billing_zip", "billing_country", "billing_phone", "billing_email",
-    "billing_contact_title", "w9_billing_address", "w9_name",
+    "billing_zip", "billing_country", "billing_phone", "billing_fax",
+    "billing_email", "billing_contact_title", "w9_billing_address", "w9_name",
 ]
 
 

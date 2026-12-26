@@ -63,6 +63,10 @@ _LOCATION_KEYS = [
     "street", "suite", "city", "state", "zip", "county", "phone", "fax",
     "email", "hours", "group_npi", "practice_name", "office_manager",
     "billing_contact",
+    # questionnaire / billing details — emitted only when present
+    "accepting_new_patients", "handicap_accessible", "telemedicine",
+    "billing_address", "billing_city", "billing_state", "billing_zip",
+    "billing_phone", "billing_fax", "billing_email",
 ]
 
 
@@ -73,18 +77,25 @@ def _normalise_location(loc: Dict[str, Any], index: int) -> Dict[str, Any]:
     }
     if loc.get("location_number") is not None:
         out["location_number"] = loc["location_number"]
+    # Optional per-location fields are included only when a value was found
+    # ("if present, otherwise ignore") — blanks are omitted, not fabricated.
     for k in _LOCATION_KEYS:
-        out[k] = loc.get(k, "") or ""
-    out["zip"] = loc.get("zip") or loc.get("zip_code") or ""
-    out["group_npi"] = loc.get("group_npi", "") or ""
+        v = loc.get(k)
+        if v not in (None, ""):
+            out[k] = v
+    if not out.get("zip") and (loc.get("zip_code")):
+        out["zip"] = loc["zip_code"]
     group_npis = loc.get("group_npis") or ([loc["group_npi"]] if loc.get("group_npi") else [])
-    out["group_npis"] = [g for g in group_npis if g]
-    out["individual_npi"] = loc.get("individual_npi", "") or ""
+    if group_npis:
+        out["group_npis"] = [g for g in group_npis if g]
+    if loc.get("individual_npi"):
+        out["individual_npi"] = loc["individual_npi"]
     out["tax_id"] = normalize_tax_id(loc.get("tax_id", ""))
     out["pages"] = loc.get("pages", []) or []
     out["confidence"] = loc.get("confidence", 0.8)
     out["low_confidence"] = bool(loc.get("low_confidence", False))
-    out["notes"] = loc.get("notes", []) or []
+    if loc.get("notes"):
+        out["notes"] = loc["notes"]
     return out
 
 

@@ -256,7 +256,13 @@ def extract_email(value: object) -> str:
 def extract_date(value: object) -> str:
     text = str(value or "")
     m = re.search(r"\b(\d{1,2}[/\-]\d{1,2}[/\-]\d{2,4})\b", text)
-    return m.group(1) if m else ""
+    if m:
+        return m.group(1)
+    # Month/Year forms ("INITIAL CERTIFICATION DATE (MM/YYYY)" -> 05/2015).
+    m = re.search(r"\b(0?[1-9]|1[0-2])[/\-](\d{4})\b", text)
+    if m:
+        return f"{int(m.group(1)):02d}/{m.group(2)}"
+    return ""
 
 
 # ---------------------------------------------------------------------------

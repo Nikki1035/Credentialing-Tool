@@ -35,6 +35,29 @@ document.addEventListener('DOMContentLoaded', function() {
     serverWarning.style.display = 'block';
   }
 
+  // Populate the form-type dropdown from the server registry (falls back to the
+  // static options already in the HTML if the server is unreachable).
+  function loadFormTypes() {
+    fetch(API_BASE + '/api/forms')
+      .then(r => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)))
+      .then(data => {
+        if (!formTypeSelect || !data || !Array.isArray(data.options)) return;
+        const current = formTypeSelect.value;
+        formTypeSelect.innerHTML = '';
+        const auto = document.createElement('option');
+        auto.value = 'auto'; auto.textContent = 'Auto-detect';
+        formTypeSelect.appendChild(auto);
+        data.options.forEach(o => {
+          const opt = document.createElement('option');
+          opt.value = o.key; opt.textContent = o.label;
+          formTypeSelect.appendChild(opt);
+        });
+        if (current) formTypeSelect.value = current;
+      })
+      .catch(() => { /* keep static options */ });
+  }
+  loadFormTypes();
+
   let lastResult = null;
   let allResults = [];
 
@@ -69,8 +92,10 @@ document.addEventListener('DOMContentLoaded', function() {
       shown++;
       const div = document.createElement('div');
       div.className = 'session-card-item' + (r === lastResult ? ' active' : '');
+      const isRef = (r.formType || {}).kind === 'reference' || r.status === 'reference';
       const title = document.createElement('strong');
-      title.textContent = p.name || p.provider_name || p.full_name || 'Unknown';
+      title.textContent = p.name || p.provider_name || p.full_name ||
+        (isRef ? ((r.formType || {}).label || 'Reference document') : 'Unknown');
       div.appendChild(title);
       div.appendChild(document.createTextNode(
         ' | NPI: ' + (p.individual_npi || p.npi || '—') +
@@ -180,8 +205,10 @@ document.addEventListener('DOMContentLoaded', function() {
     let count = 0;
     (result.taxProfiles || []).forEach(tp => {
       (tp.locations || []).forEach(loc => {
+        const tid = tp.taxId || loc.tax_id || '';
         locationsList.appendChild(locationCard(
-          (loc.role || 'location') + ' — Tax ID ' + (tp.taxId || loc.tax_id || ''), loc));
+          (loc.role || 'location') + (loc.location_number ? ' #' + loc.location_number : '') +
+          ' — Tax ID ' + (tid || 'Unspecified'), loc));
         count++;
       });
     });
@@ -240,6 +267,34 @@ document.addEventListener('DOMContentLoaded', function() {
       return;
     }
 
+    // Reference documents (code lists, bulletins, instruction guides) carry no
+    // provider data — show a clear notice instead of an empty provider card.
+    const _ft = result.formType || {};
+    if (_ft.kind === 'reference' || result.status === 'reference') {
+      const ref = result.reference || {};
+      providerName.textContent = ref.title || _ft.label || 'Reference document';
+      npiDisplay.textContent = 'NPI: —';
+      caqhDisplay.textContent = 'CAQH ID: —';
+      taxIdQueryText.textContent = result.taxIdQuery || '—';
+      taxIdMatched.textContent = '—';
+      providerDetailsTable.innerHTML =
+        '<tr><td colspan="2">Reference document — no provider data extracted.</td></tr>';
+      locationsList.textContent = 'No locations (reference document).';
+      taxProfilesList.textContent = 'Not applicable (reference document).';
+      lowConfidenceList.textContent = '—';
+      notesList.innerHTML = '';
+      const refNotes = (result.notes && result.notes.length)
+        ? result.notes : ['Reference document — no provider data extracted.'];
+      refNotes.forEach(n => { const li = document.createElement('li'); li.textContent = String(n); notesList.appendChild(li); });
+      notesCard.style.display = 'block';
+      detectedForm.textContent = _ft.label || _ft.key || '—';
+      detectionConfidence.textContent = ((_ft.confidence || 0) * 100).toFixed(1) + '%';
+      inputMode.textContent = (_ft.inputMode || 'unknown').charAt(0).toUpperCase() + (_ft.inputMode || 'unknown').slice(1);
+      detectionCard.style.display = 'block';
+      renderSessionCards(sessionSearch ? sessionSearch.value : '');
+      return;
+    }
+
     const provider = result.provider || {};
     providerName.textContent = provider.name || provider.provider_name || provider.full_name || 'Unknown';
     npiDisplay.textContent = 'NPI: ' + (provider.npi || provider.individual_npi || '—');
@@ -273,7 +328,7 @@ document.addEventListener('DOMContentLoaded', function() {
         const li = document.createElement('li');
         const roles = (profile.roles || []).join(', ') || '—';
         const strong = document.createElement('strong');
-        strong.textContent = 'Tax ID: ' + profile.taxId;
+        strong.textContent = 'Tax ID: ' + (profile.taxId || 'Unspecified');
         li.appendChild(strong);
         li.appendChild(document.createTextNode(' | Roles: ' + roles + ' | Locations: ' + profile.totalLocations));
         taxProfilesList.appendChild(li);

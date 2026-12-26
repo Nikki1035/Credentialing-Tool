@@ -1,20 +1,347 @@
 """Form-type-aware provider data extraction profiles.
 
-Each profile knows:
-  - How to detect its form type from the document content.
-  - Which fields to extract and from which pages/sections.
-  - How to segment locations, tax IDs, and business arrangements.
-  - How to filter observations by Tax ID query (if any).
+Architecture (2026 expansion):
+
+* ``FORM_REGISTRY`` is the single source of truth for every supported form.
+  Each entry carries a detection key, human label, form family, kind
+  (``provider`` or ``reference``), widget-hint trust mode, weighted detection
+  patterns and the extractor to run.  Registry order is the tie-break order
+  used by :func:`detect_form_type`.
+* :func:`detect_form_type` scores every registry entry against the lowered,
+  whitespace-normalised document text and returns the best match with a
+  confidence, an input mode and the matched patterns.
+* Location segmentation is driven by *document-order heading/label anchors*
+  (``Primary Practice Location``, ``Secondary Office``, ``LOCATION # N``,
+  ``Attachment F – Other Practice Locations``, ``Section H/I`` …), never by
+  absolute page numbers, so shuffled page order cannot change results.
+* :func:`extract_form` is the single entry point: it detects (or accepts) the
+  form type, extracts label-anchored observations once, and returns a
+  structured ``{fields, locations, detection, …}`` payload consumed by the
+  resolver and the server.  ``extract_provider_data`` is a thin compatibility
+  wrapper that flattens the same payload.
 """
 
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
 from .models import Document, PageData, Line, Token
 from .fields import Observation, extract_observations, normalize_field_value
+from .normalize import normalize_tax_id
+
+
+# ---------------------------------------------------------------------------
+# Form registry
+# ---------------------------------------------------------------------------
+
+def _P(*pairs: Tuple[str, float]) -> List[Tuple[re.Pattern, float, str]]:
+    return [(re.compile(p, re.IGNORECASE), w, p) for p, w in pairs]
+
+
+FORM_REGISTRY: List[Dict[str, Any]] = [
+    {
+        "key": "caqh_application",
+        "label": "CAQH Provider Application",
+        "family": "caqh",
+        "kind": "provider",
+        "trust_hints": "person",
+        "extractor": "caqh",
+        "patterns": _P(
+            (r"caqh\s+automatically\s+applies", 0.95),
+            (r"\bstd\.?\s*app\.?\s*v\.?\s*5", 0.82),
+            (r"section\s+1\s+personal\s+information\s+and\s+professional\s+ids", 0.60),
+            (r"\bprovider\s+application\b", 0.60),
+        ),
+    },
+    {
+        "key": "nh_caqh_data_form",
+        "label": "NH CAQH Provider Data Form",
+        "family": "nh",
+        "kind": "provider",
+        "trust_hints": "all",
+        "extractor": "nh",
+        "patterns": _P(
+            (r"caqh\s+provider\s+data\s+form", 0.95),
+            (r"use\s+this\s+form\s+to\s+enroll\s+a\s+medical\s+practitioner\s+only", 0.90),
+        ),
+    },
+    {
+        "key": "kentucky_kaper",
+        "label": "Kentucky KAPER-1 Provider Evaluation / Reevaluation",
+        "family": "kaper",
+        "kind": "provider",
+        "trust_hints": "all",
+        "extractor": "universal",
+        "patterns": _P(
+            (r"kaper[\s\-]*1", 0.96),
+            (r"caqh\s+automatically\s+applies", 0.80),
+            (r"\bstd\.?\s*app\.?\s*v\.?\s*5", 0.80),
+            (r"section\s+1\s+personal\s+information\s+and\s+professional\s+ids", 0.65),
+            (r"\bprovider\s+application\b", 0.60),
+        ),
+    },
+    {
+        "key": "kentucky_code_lists",
+        "label": "Kentucky KAPER-1 Code Lists",
+        "family": "reference",
+        "kind": "reference",
+        "trust_hints": "none",
+        "extractor": None,
+        "patterns": _P(
+            (r"^\s*code\s+lists\b", 0.98),
+            (r"provider\s+type\s+codes", 0.85),
+            (r"\bkaper[\s\-]*1\b", 0.60),
+        ),
+    },
+    {
+        "key": "louisiana_standardized",
+        "label": "Louisiana Standardized Credentialing Application",
+        "family": "louisiana",
+        "kind": "provider",
+        "trust_hints": "all",
+        "extractor": "universal",
+        "patterns": _P(
+            (r"louisiana\s+standardized\s+credentialing\s+application", 0.95),
+            (r"last\s+revised\s+05/2026", 0.85),
+            (r"institution\s*/\s*group\s*/\s*clinic\s+name", 0.80),
+            (r"name\s+to\s+which\s+employer\s+identification\s+number", 0.80),
+            (r"tax\s+identification\s+number", 0.75),
+            (r"primary\s+practice\s+location", 0.70),
+        ),
+    },
+    {
+        "key": "louisiana_bulletin",
+        "label": "Louisiana Bulletin – Standardized Credentialing Update",
+        "family": "reference",
+        "kind": "reference",
+        "trust_hints": "none",
+        "extractor": None,
+        "patterns": _P(
+            (r"bulletin\s+\d{4}-\d{2}", 0.98),
+            (r"re:\s*[a-z ]*standardized\s+credentialing", 0.88),
+            (r"louisiana\s+standardized\s+credentialing\s+application", 0.80),
+        ),
+    },
+    {
+        "key": "texas_standard",
+        "label": "Texas Standardized Credentialing Application",
+        "family": "texas",
+        "kind": "provider",
+        "trust_hints": "all",
+        "extractor": "universal",
+        "patterns": _P(
+            (r"texas\s+standardized\s+credentialing\s+application", 0.95),
+            (r"\blhl\s*234\b", 0.88),
+            (r"attachment\s+f\b", 0.80),
+            (r"practice\s+location\s+address\s+primary", 0.75),
+            (r"section\s+i\s*-\s*individual\s+information", 0.70),
+        ),
+    },
+    {
+        "key": "oklahoma_uniform",
+        "label": "Oklahoma Uniform Credentialing Application",
+        "family": "oklahoma",
+        "kind": "provider",
+        "trust_hints": "all",
+        "extractor": "universal",
+        "patterns": _P(
+            (r"oklahoma\s+state\s+department\s+of\s+health", 0.96),
+            (r"oklahoma\.gov/health", 0.88),
+            (r"section\s+14:\s*additional\s+information", 0.85),
+            (r"uniform\s+credentialing\s+application\s+frequently\s+asked\s+questions", 0.90),
+            (r"uniform\s+credentialing\s+application", 0.80),
+            (r"section\s+11:\s*office\s+information", 0.80),
+        ),
+    },
+    {
+        "key": "mississippi_participating",
+        "label": "Mississippi Participating Physician Application",
+        "family": "mississippi",
+        "kind": "provider",
+        "trust_hints": "all",
+        "extractor": "universal",
+        "patterns": _P(
+            (r"mississippi\s+participating\s+physician", 0.95),
+            (r"regulation\s+no\.?\s*88[\s-]*101", 0.95),
+            (r"mississippi\s+insurance\s+department", 0.86),
+            (r"heath\s+care\s+professional\s+credentialing\s+verification", 0.80),
+            (r"part\s+3\s+chapter\s+11", 0.70),
+        ),
+    },
+    {
+        "key": "north_carolina_uniform",
+        "label": "North Carolina Uniform Provider Credentialing Application",
+        "family": "north_carolina",
+        "kind": "provider",
+        "trust_hints": "all",
+        "extractor": "universal",
+        "patterns": _P(
+            (r"uniform\s+application\s+to\s+participate\s+as\s+a\s+health\s*care\s+practitioner", 0.95),
+            (r"north\s+carolina\s+department\s+of\s+insurance", 0.88),
+            (r"areas\s+of\s+clinical\s+expertise", 0.70),
+            (r"accepting\s+new\s+patients\??\s*yes\s+no\s+restrictions", 0.70),
+            (r"secondary\s+office\s+address", 0.70),
+        ),
+    },
+    {
+        "key": "new_jersey_mc5",
+        "label": "New Jersey MC-5 Universal Physician Application",
+        "family": "new_jersey",
+        "kind": "provider",
+        "trust_hints": "all",
+        "extractor": "universal",
+        "patterns": _P(
+            (r"new\s+jersey\s+universal\s+phy[a-z]*ician\s+application", 0.95),
+            (r"non[\s-]*primary\s+care\s+specialist", 0.80),
+            (r"other\s+practice\s+information\s*\(specify\s+for\s+each\s+site\)", 0.82),
+            (r"years\s+associated\s+with\s+other\s+name\s+used", 0.75),
+            (r"type\s+of\s+service\s+provided", 0.70),
+        ),
+    },
+    {
+        "key": "new_jersey_mc6",
+        "label": "New Jersey MC-6 Physician Recredentialing Application",
+        "family": "new_jersey",
+        "kind": "provider",
+        "trust_hints": "all",
+        "extractor": "universal",
+        "patterns": _P(
+            (r"new\s+jersey\s+physician\s+recredentialing\s+application", 0.95),
+            (r"tax\s+id\s+number\s+and\s+associated", 0.82),
+            (r"practice\s+location\s+information\s*-\s*primary\s+office", 0.82),
+            (r"corporate\s+name\s*\(if\s+different\s+from\s+name\s+above\)", 0.72),
+            (r"non-english\s+languages\s+spoken", 0.70),
+        ),
+    },
+    {
+        "key": "new_jersey_instructions",
+        "label": "New Jersey MC-5 / MC-6 Instructions",
+        "family": "reference",
+        "kind": "reference",
+        "trust_hints": "none",
+        "extractor": None,
+        "patterns": _P(
+            (r"information\s+for\s+using\s+and\s+completing\s+the", 0.98),
+            (r"new\s+jersey\s+universal\s+phy[a-z]*ician\s+application", 0.85),
+            (r"new\s+jersey\s+physician\s+recredentialing\s+application", 0.85),
+            (r"\(mc-5\)\s+and\s+new\s+jersey", 0.80),
+        ),
+    },
+    {
+        "key": "illinois_standard",
+        "label": "Illinois Uniform Health Care & Hospital Credentials Form",
+        "family": "illinois",
+        "kind": "provider",
+        "trust_hints": "all",
+        "extractor": "universal",
+        "patterns": _P(
+            (r"uniform\s+health\s+care\s+and\s+hospital\s+credentials\s+form", 0.95),
+            (r"section\s+965\.?\s*appendix\s+a", 0.90),
+            (r"chapter\s+a:\s*general\s+and\s+practice\s+information", 0.85),
+            (r"section\s+k\.?\s*primary\s+site\s+information", 0.82),
+            (r"section\s+l\.?\s*primary\s+site\s+tax\s+information", 0.82),
+            (r"state\s+of\s+illinois", 0.60),
+        ),
+    },
+    {
+        "key": "illinois_recredentialing",
+        "label": "Illinois Uniform Recredentialing Form",
+        "family": "illinois",
+        "kind": "provider",
+        "trust_hints": "all",
+        "extractor": "universal",
+        "patterns": _P(
+            (r"recredentialing\s+and\s+business\s+data\s+gathering\s+form", 0.96),
+            (r"health\s+care\s+professional\s+recredentialing", 0.88),
+            (r"section\s+h\.?\s*primary\s+site\s+information", 0.82),
+            (r"section\s+i\.?\s*additional\s+site\s+information", 0.82),
+            (r"state\s+of\s+illinois", 0.60),
+        ),
+    },
+    {
+        "key": "illinois_update",
+        "label": "Illinois Uniform Updating Form",
+        "family": "illinois",
+        "kind": "provider",
+        "trust_hints": "all",
+        "extractor": "universal",
+        "patterns": _P(
+            (r"update\s+data\s+gathering\s+form", 0.97),
+            (r"notification\s+of\s+changes", 0.88),
+            (r"section\s+965\.?\s*appendix\s+c", 0.85),
+            (r"state\s+of\s+illinois", 0.60),
+        ),
+    },
+    {
+        "key": "caqh_quick_reference",
+        "label": "CAQH Quick Reference Guide",
+        "family": "reference",
+        "kind": "reference",
+        "trust_hints": "none",
+        "extractor": None,
+        "patterns": _P(
+            (r"quick\s+reference\s+guide", 0.96),
+            (r"dentist", 0.70),
+        ),
+    },
+    {
+        "key": "oregon_application",
+        "label": "Oregon Practitioner Credentialing Application",
+        "family": "oregon",
+        "kind": "provider",
+        "trust_hints": "all",
+        "extractor": "universal",
+        "patterns": _P(
+            (r"oregon\s+practitioner\s+credentialing\s+application", 0.95),
+            (r"msc\s*9048(?!\s*r)", 0.88),
+            (r"300[- ]?265163", 0.85),
+        ),
+    },
+    {
+        "key": "oregon_recredentialing",
+        "label": "Oregon Practitioner Recredentialing Application",
+        "family": "oregon",
+        "kind": "provider",
+        "trust_hints": "all",
+        "extractor": "universal",
+        "patterns": _P(
+            (r"oregon\s+practitioner\s+recredentialing\s+application", 0.95),
+            (r"msc\s*9048r", 0.90),
+            (r"300[- ]?265500", 0.85),
+            (r"oregon\s+practitioner\s+credentialing\s+application", 0.78),
+        ),
+    },
+]
+
+GENERIC_ENTRY: Dict[str, Any] = {
+    "key": "generic",
+    "label": "Generic / Auto-detect",
+    "family": "generic",
+    "kind": "provider",
+    "trust_hints": "all",
+    "extractor": "universal",
+    "patterns": [],
+}
+
+_REGISTRY_BY_KEY = {e["key"]: e for e in FORM_REGISTRY}
+
+
+def get_form_entry(form_type: Optional[str]) -> Dict[str, Any]:
+    if form_type and form_type in _REGISTRY_BY_KEY:
+        return _REGISTRY_BY_KEY[form_type]
+    return GENERIC_ENTRY
+
+
+def registry_choices() -> List[Dict[str, str]]:
+    """Chooser options: provider forms in registry order, then generic."""
+    out = [
+        {"key": e["key"], "label": e["label"], "kind": e["kind"]}
+        for e in FORM_REGISTRY if e["kind"] == "provider"
+    ]
+    out.append({"key": "generic", "label": GENERIC_ENTRY["label"], "kind": "provider"})
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -24,58 +351,49 @@ from .fields import Observation, extract_observations, normalize_field_value
 def detect_form_type(doc: Document) -> dict:
     """Auto-detect the form type from the document content.
 
-    Returns dict with:
-      - form_type: one of "caqh_application", "nh_caqh_data_form", 
-        "illinois_standard", "louisiana_standardized", "texas_standard", "generic"
-      - confidence: float 0-1
-      - input_mode: "text" | "handwritten" | "mixed"
-      - detection_details: dict with matched patterns
+    Returns dict with ``form_type``, ``confidence`` (0-1), ``input_mode``
+    (text | text_scanned | handwritten | mixed), and ``detection_details``.
     """
-    full_text = doc.text.lower()
-    
-    # Analyze input mode
+    full_text = re.sub(r"[ \t]+", " ", doc.text).lower()
     input_mode = _detect_input_mode(doc)
-    
-    # Detection patterns with confidence
-    patterns = [
-        ("caqh_application", r"caqh\s+automatically\s+applies", 0.95),
-        ("nh_caqh_data_form", r"caqh\s+provider\s+data\s+form", 0.95),
-        ("nh_caqh_data_form", r"use this form to enroll a medical practitioner only", 0.9),
-        ("illinois_standard", r"state\s+of\s+illinois", 0.95),
-        ("louisiana_standardized", r"louisiana\s+standardized\s+credentialing", 0.95),
-        ("texas_standard", r"texas\s+standardized\s+credentialing", 0.95),
-    ]
-    
-    matched = []
-    best_confidence = 0.0
-    best_type = "generic"
-    
-    for ftype, pattern, confidence in patterns:
-        if re.search(pattern, full_text):
-            matched.append({"pattern": pattern, "confidence": confidence})
-            if confidence > best_confidence:
-                best_confidence = confidence
-                best_type = ftype
-    
+
+    scored: List[Tuple[float, float, int, int, Dict[str, Any], List[Tuple[str, float]]]] = []
+    for idx, entry in enumerate(FORM_REGISTRY):
+        matched = [(raw, w) for rx, w, raw in entry["patterns"] if rx.search(full_text)]
+        if not matched:
+            continue
+        max_w = max(w for _, w in matched)
+        score = min(0.99, max_w + 0.02 * (len(matched) - 1))
+        scored.append((score, max_w, len(matched), idx, entry, matched))
+
+    # Tie-break: score, then strongest weight, then match count, then registry order.
+    scored.sort(key=lambda x: (-x[0], -x[1], -x[2], x[3]))
+
+    if scored:
+        score, _max_w, _count, _idx, entry, matched = scored[0]
+        form_type = entry["key"]
+        confidence = round(score, 3)
+        matched_patterns = [{"pattern": raw, "confidence": w} for raw, w in matched]
+    else:
+        form_type = "generic"
+        confidence = 0.3
+        matched_patterns = []
+
     return {
-        "form_type": best_type,
-        "confidence": best_confidence if matched else 0.3,
+        "form_type": form_type,
+        "confidence": confidence,
         "input_mode": input_mode,
         "detection_details": {
-            "matched_patterns": matched,
+            "matched_patterns": matched_patterns,
             "total_text_length": len(full_text),
             "has_native_text": any(p.has_native_text for p in doc.pages),
             "ocr_pages": doc.ocr_pages,
-        }
+        },
     }
 
 
 def _detect_input_mode(doc: Document) -> str:
-    """Detect if document is text-based, scanned text, handwritten, or mixed.
-
-    Heuristic: OCR token confidence is high (~90) for typed scans and low
-    (~50) for handwriting, which cleanly separates the two OCR-only cases.
-    """
+    """Detect if document is text-based, scanned text, handwritten, or mixed."""
     total_pages = len(doc.pages)
     native_text_pages = sum(1 for p in doc.pages if p.has_native_text)
     ocr_pages = len(doc.ocr_pages)
@@ -95,18 +413,324 @@ def _detect_input_mode(doc: Document) -> str:
 
 
 # ---------------------------------------------------------------------------
-# NH CAQH Provider Data Form profile
+# Location segmentation (document-order heading / label anchors)
 # ---------------------------------------------------------------------------
 
-def _extract_nh_fields(doc: Document, tax_id_query: Optional[str] = None) -> Dict[str, Any]:
-    """Extract fields from a 2-page NH CAQH Provider Data Form."""
-    observations = extract_observations(doc)
+_LOC_FIELDS = {
+    "street", "suite", "city", "state", "zip", "county", "phone", "fax",
+    "email", "hours", "group_npi", "tax_id", "practice_name", "office_manager",
+    "billing_contact", "back_office_phone", "site_specific_medicaid",
+    "location_number", "group_name_tax", "group_number",
+}
 
+# Heading-line anchors: (regex, role, number-group).  ``number`` None means the
+# segment number is auto-assigned.
+_HEADING_ANCHORS: List[Tuple[re.Pattern, str, Optional[int]]] = [
+    (re.compile(r"\bprimary\s+practice\s+location\b", re.I), "primary", None),
+    (re.compile(r"\bprimary\s+practice\b(?!s)", re.I), "primary", None),
+    (re.compile(r"\b(?:second|2nd)\s+practice\s+location\b", re.I), "secondary", None),
+    (re.compile(r"\bthird\s+practice\s+location\b", re.I), "additional", 3),
+    (re.compile(r"\bfourth\s+practice\s+location\b", re.I), "additional", 4),
+    (re.compile(r"\bfifth\s+practice\s+location\b", re.I), "additional", 5),
+    (re.compile(r"\b(?:additional|other)\s+practice\s+locations?\b", re.I), "additional", None),
+    (re.compile(r"\bsection\s+[kmi]\b.*\bprimary\s+site\b", re.I), "primary", None),
+    (re.compile(r"\bsection\s+[kmi]\b.*\badditional\s+site\b", re.I), "additional", None),
+    (re.compile(r"^\s*primary\s+office\s*$", re.I), "primary", None),
+    (re.compile(r"^\s*secondary\s+office\s*$", re.I), "secondary", None),
+    (re.compile(r"\bpractice\s+location\s+information\s*[-\u2013]\s*primary\s+office\b", re.I), "primary", None),
+    # CAQH / KAPER Section 4 primary (NOT the "- Page N of 5" supplemental bundles).
+    (re.compile(r"\bsection\s+4\s+practice\s+location\s+information\b(?!\s*[-\u2013]\s*page)", re.I), "primary", None),
+]
+
+# A section/chapter/part heading that is not location-related closes the current
+# location segment so later pages cannot pollute it.
+_SECTION_BREAK_RE = re.compile(
+    r"^\s*(?:section|chapter|part)\s+(?:[0-9]+|[ivxlc]+|[a-z])\b"
+    r"(?!.*(?:practice\s+location|site\s+information|office\s+information))",
+    re.I,
+)
+_ROMAN_BREAK_RE = re.compile(r"^\s*[IVX]{1,4}\.\s+[A-Z]")
+
+# Instructional sentences that merely *mention* a section name ("Please check
+# this box and complete and submit Attachment F if you have other practice
+# locations.") must not be treated as real headings/anchors.
+_HEADING_BOILERPLATE = re.compile(
+    r"\b(?:please|check\s+(?:this|all|here)|submit|complete\s+and|"
+    r"if\s+you\s+have|make\s+copies|photocopy|additional\s+sheet|"
+    r"specify|indicate\s+the|note\s*:|use\s+the|refer\s+to|see\s+attached|"
+    r"list\s+each|answer\s+the\s+following|following\s+questions)\b",
+    re.I,
+)
+
+_ROLE_RANK = {"primary": 0, "secondary": 1, "additional": 2, "covering": 3}
+
+
+def _role_rank(role: str) -> int:
+    return _ROLE_RANK.get(role, 99)
+
+
+def _anchor_from_label(label_text: str, obs: Optional[Observation] = None):
+    """Derive a (role, number) anchor from a label (and optional observation)."""
+    lbl = (label_text or "").lower()
+    # A location_number observation carries its own number in the value.
+    if obs is not None and obs.field == "location_number":
+        m = re.search(r"(\d+)", obs.value or "")
+        if m:
+            return ("additional", int(m.group(1)))
+    m = re.search(r"covering\s+location\s*#?\s*(\d+)", lbl)
+    if m:
+        return ("covering", int(m.group(1)))
+    if "covering" in lbl:
+        return ("covering", None)
+    if "secondary" in lbl:
+        return ("secondary", None)
+    if re.search(r"\bprimary\b", lbl):
+        return ("primary", None)
+    if "additional" in lbl or re.search(r"\bother\b[^:]{0,30}(office|practice|location|site)", lbl):
+        m2 = re.search(r"#\s*(\d+)", lbl)
+        return ("additional", int(m2.group(1)) if m2 else None)
+    return None
+
+
+def _segment_locations(doc: Document, observations: List[Observation]) -> "OrderedDict[str, Dict[str, Any]]":
+    """Group location-scoped observations into segments using doc-order anchors.
+
+    Returns an OrderedDict of ``key -> {role, number, observations, pages}``.
+    """
+    steps: List[Tuple[int, float, float, int, str, Any]] = []
+
+    # Heading / break events from lines.
+    for page in doc.pages:
+        for li, line in enumerate(page.lines):
+            text = line.text.strip()
+            if not text:
+                continue
+            matched_heading = False
+            # Instructional sentences that merely mention a section name
+            # ("...submit Attachment F if you have other practice locations.")
+            # are not real headings.
+            if not _HEADING_BOILERPLATE.search(text):
+                for rx, role, numgrp in _HEADING_ANCHORS:
+                    m = rx.search(text)
+                    if m:
+                        num: Optional[int] = None
+                        if numgrp is not None and m.lastindex:
+                            try:
+                                num = int(m.group(numgrp))
+                            except (ValueError, IndexError, TypeError):
+                                num = None
+                        steps.append((page.number, line.y0, line.x0, 0, "heading", (role, num)))
+                        matched_heading = True
+                        break
+            if not matched_heading and (_SECTION_BREAK_RE.match(text) or _ROMAN_BREAK_RE.match(text)):
+                steps.append((page.number, line.y0, line.x0, 0, "break", None))
+
+    # Observation events (label anchors are resolved during processing).
+    for obs in observations:
+        steps.append((obs.page, obs.y0, obs.x0, 1, "obs", obs))
+
+    steps.sort(key=lambda s: (s[0], s[1], s[2], s[3]))
+
+    segments: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+    auto_num = 0
+
+    def _ensure(role: str, number: Optional[int]) -> str:
+        nonlocal auto_num
+        if role in ("additional", "covering"):
+            if number is None:
+                auto_num += 1
+                number = auto_num
+            key = f"{role}_{number}"
+        else:
+            key = role
+        if key not in segments:
+            segments[key] = {"role": role, "number": number, "observations": [], "pages": set()}
+        return key
+
+    current: Optional[str] = None
+    for _pg, _y, _x, _kind_ord, kind, payload in steps:
+        if kind == "heading":
+            role, num = payload
+            current = _ensure(role, num)
+        elif kind == "break":
+            current = None
+        else:
+            obs: Observation = payload
+            if obs.field not in _LOC_FIELDS:
+                continue
+            anchor = _anchor_from_label(obs.label_text, obs)
+            if anchor is not None:
+                role, num = anchor
+                cur_rank = _role_rank(segments[current]["role"]) if current else -1
+                new_rank = _role_rank(role)
+                # Headings already switched us; label anchors only move forward
+                # (or to a distinctly numbered additional/covering segment).
+                if current is None or new_rank > cur_rank or (role in ("additional", "covering") and num is not None):
+                    current = _ensure(role, num)
+            if current is not None:
+                segments[current]["observations"].append(obs)
+                segments[current]["pages"].add(obs.page)
+
+    return segments
+
+
+# ---------------------------------------------------------------------------
+# Value selection helpers
+# ---------------------------------------------------------------------------
+
+_METHOD_RANK = {"same_line": 0, "widget_hint": 0, "below": 1, "above": 2}
+
+# Preference used by the universal extractor's value picker.  An AcroForm
+# field-name hint is the most authoritative signal (a filled widget's value is
+# also rendered as appearance-stream text, which can duplicate a same-line
+# read), so widget_hint beats same_line, which beats below/above.
+_PICK_METHOD_PREF = {"widget_hint": 0, "same_line": 1, "below": 2, "above": 3}
+
+
+def _pick_best(cands: List[Observation]) -> Optional[Observation]:
+    if not cands:
+        return None
+    return min(cands, key=lambda o: (
+        _PICK_METHOD_PREF.get(o.method, 4), -o.confidence, o.page, o.y0, o.x0))
+
+
+_LOCATION_OUT_FIELDS = [
+    "street", "suite", "city", "state", "zip", "county", "phone", "fax",
+    "email", "hours", "group_npi", "tax_id", "practice_name", "office_manager",
+    "billing_contact",
+]
+
+
+def _build_location(key: str, seg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    by_field: Dict[str, List[Observation]] = defaultdict(list)
+    for obs in seg["observations"]:
+        by_field[obs.field].append(obs)
+    loc: Dict[str, Any] = {
+        "role": seg["role"],
+        "location_number": seg.get("number"),
+        "pages": sorted(seg["pages"]),
+    }
+    has_data = False
+    confs: List[float] = []
+    for field in _LOCATION_OUT_FIELDS:
+        best = _pick_best(by_field.get(field, []))
+        if best is not None and best.value:
+            loc[field] = best.value
+            has_data = True
+            confs.append(best.confidence)
+    if not has_data:
+        return None
+    loc["group_npis"] = [loc["group_npi"]] if loc.get("group_npi") else []
+    loc["confidence"] = round(sum(confs) / len(confs), 3) if confs else 0.8
+    loc["low_confidence"] = any(o.low_confidence for o in seg["observations"])
+    return loc
+
+
+# Scalar provider fields collected globally (allowlist superset).
+_GLOBAL_FIELDS = [
+    "first_name", "last_name", "middle_name", "suffix",
+    "other_first_name", "other_last_name", "other_middle_name",
+    "degree", "dob", "gender", "ssn",
+    "individual_npi", "group_npi", "caqh_id",
+    "tax_id", "individual_tax_id", "group_tax_id", "primary_tax_id",
+    "medicaid_id", "medicare_id", "dea_number", "upin",
+    "license_number", "license_state", "license_expiration_date",
+    "license_status_code", "license_type", "license_issue_date",
+    "primary_specialty", "secondary_specialty", "specialty", "taxonomy",
+    "board_name", "board_expiration_date",
+    "practice_name", "group_name_tax", "group_corporate_name",
+    "office_manager", "billing_contact",
+    "email", "phone", "fax", "website",
+    "handicap_accessible", "accessibility_features",
+    "parking_accessible", "entrance_accessible", "restroom_accessible",
+    "exam_room_accessible", "elevator_accessible", "ramp_accessible",
+    "telemedicine", "teledentistry",
+    "billing_address", "billing_address_line2", "billing_city", "billing_state",
+    "billing_zip", "billing_country", "billing_phone", "billing_email",
+    "billing_contact_title", "w9_billing_address", "w9_name",
+]
+
+
+def _build_global_fields(observations: List[Observation], locations: List[Dict[str, Any]]) -> Dict[str, Any]:
     by_field: Dict[str, List[Observation]] = defaultdict(list)
     for obs in observations:
         by_field[obs.field].append(obs)
 
-    def _first_obs(f: str, methods: list[str] | None = None) -> Optional[str]:
+    fields: Dict[str, Any] = {}
+    for field in _GLOBAL_FIELDS:
+        best = _pick_best(by_field.get(field, []))
+        if best is not None and best.value:
+            fields[field] = best.value
+
+    # Compose names (display name is First + Last, matching the legacy output;
+    # middle/suffix remain separate fields).
+    first = fields.get("first_name", "")
+    last = fields.get("last_name", "")
+    if first or last:
+        full = " ".join(p for p in (first, last) if p)
+        fields.setdefault("provider_name", full)
+        fields.setdefault("full_name", full)
+        fields.setdefault("npi", fields.get("individual_npi", ""))
+        fields.setdefault("npi_1", fields.get("individual_npi", ""))
+    # AKA / alias from other-name parts.
+    other_parts = [fields.get("other_first_name", ""), fields.get("other_middle_name", ""),
+                   fields.get("other_last_name", "")]
+    other_name = " ".join(p for p in other_parts if p)
+    if other_name and not fields.get("alias_name"):
+        fields["alias_name"] = other_name
+        fields["aka"] = other_name
+
+    # Inherit a global practice name into locations that lack one.
+    g_pn = fields.get("practice_name")
+    if g_pn:
+        for loc in locations:
+            if not loc.get("practice_name"):
+                loc["practice_name"] = g_pn
+    return fields
+
+
+# ---------------------------------------------------------------------------
+# Universal extractor
+# ---------------------------------------------------------------------------
+
+def _extract_universal(doc: Document, observations: List[Observation],
+                       form_key: str, entry: Dict[str, Any]) -> Dict[str, Any]:
+    segments = _segment_locations(doc, observations)
+    locations: List[Dict[str, Any]] = []
+    for key, seg in segments.items():
+        loc = _build_location(key, seg)
+        if loc is not None:
+            locations.append(loc)
+
+    # Fallback: no anchors at all — treat the first location values as primary.
+    if not locations:
+        by_field: Dict[str, List[Observation]] = defaultdict(list)
+        for obs in observations:
+            if obs.field in _LOC_FIELDS:
+                by_field[obs.field].append(obs)
+        if by_field:
+            seg = {"role": "primary", "number": None,
+                   "observations": [o for f in by_field.values() for o in f],
+                   "pages": {o.page for f in by_field.values() for o in f}}
+            loc = _build_location("primary", seg)
+            if loc is not None:
+                locations.append(loc)
+
+    fields = _build_global_fields(observations, locations)
+    return {"fields": fields, "locations": locations}
+
+
+# ---------------------------------------------------------------------------
+# NH CAQH Provider Data Form extractor (2-page scanned form)
+# ---------------------------------------------------------------------------
+
+def _extract_nh(doc: Document, observations: List[Observation],
+                form_key: str, entry: Dict[str, Any]) -> Dict[str, Any]:
+    by_field: Dict[str, List[Observation]] = defaultdict(list)
+    for obs in observations:
+        by_field[obs.field].append(obs)
+
+    def _first_obs(f: str, methods: Optional[List[str]] = None) -> Optional[str]:
         L = by_field.get(f, [])
         if methods:
             for o in L:
@@ -122,62 +746,20 @@ def _extract_nh_fields(doc: Document, tax_id_query: Optional[str] = None) -> Dic
 
     def best_by_method(f: str) -> Optional[str]:
         """Prefer same_line/widget, then below, then above (NH values sit below captions)."""
-        rank = {"same_line": 0, "widget_hint": 0, "below": 1, "above": 2}
         L = by_field.get(f, [])
         if not L:
             return None
-        return min(L, key=lambda o: (rank.get(o.method, 3), -o.confidence)).value
+        return min(L, key=lambda o: (_METHOD_RANK.get(o.method, 3), -o.confidence)).value
 
-    # --- Core person-identity fields ---
-    provider_name = best_obs("first_name") + " " + _first_obs("last_name", ["same_line", "widget_hint"])
-    if not provider_name.strip():
-        provider_name = "Unknown"
+    first_name = _first_obs("first_name", ["same_line", "widget_hint"])
+    last_name = _first_obs("last_name", ["same_line", "widget_hint"])
+    middle_name = _first_obs("middle_name", ["same_line", "widget_hint"])
+    provider_name = " ".join(p for p in (first_name, last_name) if p)
 
-    # IDs
-    dob = _first_obs("dob", ["same_line", "widget_hint"])
-    individual_npi = _first_obs("individual_npi", ["same_line", "widget_hint"])
-    caqh_id = _first_obs("caqh_id", ["same_line", "widget_hint"])
-    tax_id = _first_obs("tax_id", ["same_line", "widget_hint"])
-    primary_tax_id = _first_obs("primary_tax_id", ["same_line", "widget_hint"])
-    individual_tax_id = _first_obs("individual_tax_id", ["same_line", "widget_hint"])
-    group_tax_id = _first_obs("group_tax_id", ["same_line", "widget_hint"])
-    medicaid_id = _first_obs("medicaid_id", ["same_line", "widget_hint"])
-    medicaid_state = _first_obs("medicaid_state", ["same_line", "widget_hint"])
-    medicare_id = _first_obs("medicare_id", ["same_line", "widget_hint"])
-    dea_number = _first_obs("dea_number", ["same_line", "widget_hint"])
-    dea_state = _first_obs("dea_state", ["same_line", "widget_hint"])
-    dea_issue_date = _first_obs("dea_issue_date", ["same_line", "widget_hint"])
-    dea_expiration_date = _first_obs("dea_expiration_date", ["same_line", "widget_hint"])
-    upin = _first_obs("upin", ["same_line", "widget_hint"])
-    license_number = _first_obs("license_number", ["same_line", "widget_hint"])
-    license_state = _first_obs("license_state", ["same_line", "widget_hint"])
-    license_issue_date = _first_obs("license_issue_date", ["same_line", "widget_hint"])
-    license_expiration = _first_obs("license_expiration_date", ["same_line", "widget_hint"])
-    license_status_code = _first_obs("license_status_code", ["same_line", "widget_hint"])
-    license_type = _first_obs("license_type", ["same_line", "widget_hint"])
-    degree = _first_obs("degree", ["same_line", "widget_hint"])
-    gender = _first_obs("gender", ["same_line", "widget_hint"])
-    
-    # Practice
-    practice_name = best_obs("practice_name")
-    group_npi = _first_obs("group_npi", ["same_line", "widget_hint"])
-    group_corporate_name = _first_obs("group_corporate_name", ["same_line", "widget_hint"])
-    group_name_tax = _first_obs("group_name_tax", ["same_line", "widget_hint"])
-    group_number = _first_obs("group_number", ["same_line", "widget_hint"])
-    group_number_corresponding = _first_obs("group_number_corresponding", ["same_line", "widget_hint"])
-    billing_company = _first_obs("billing_company", ["same_line", "widget_hint"])
-    department_name = _first_obs("department_name", ["same_line", "widget_hint"])
-    check_payable_to = _first_obs("check_payable_to", ["same_line", "widget_hint"])
-    building_name = _first_obs("building_name", ["same_line", "widget_hint"])
-    office_manager = _first_obs("office_manager", ["same_line", "widget_hint"])
-    billing_contact = _first_obs("billing_contact", ["same_line", "widget_hint"])
-    
-    # Board/Credentials (values sit BELOW captions on the NH form)
+    # Board/Credentials (values sit BELOW captions on the NH form).
     board_name = best_by_method("board_name")
     board_expiration = best_by_method("board_expiration_date")
     if not board_expiration:
-        # "Expiration Date:" after the board name is labelled license_expiration_date
-        # by the generic patterns; take the closest such date below the board value.
         _bobs = [o for o in by_field.get("board_name", []) if o.method == "below"] or by_field.get("board_name", [])
         if _bobs:
             _b = min(_bobs, key=lambda o: (0 if o.method == "below" else 1, -o.confidence))
@@ -185,33 +767,54 @@ def _extract_nh_fields(doc: Document, tax_id_query: Optional[str] = None) -> Dic
                       if o.page == _b.page and o.y0 >= _b.y0 - 5]
             if _cands:
                 board_expiration = min(_cands, key=lambda o: o.y0).value
-    primary_specialty = best_by_method("primary_specialty")
-    secondary_specialty = best_by_method("secondary_specialty")
-    specialty = best_by_method("specialty")
-    taxonomy = best_by_method("taxonomy")
-    
-    # Contact
-    email = _first_obs("email", ["same_line", "widget_hint"])
-    phone = _first_obs("phone", ["same_line", "widget_hint"])
-    fax = _first_obs("fax", ["same_line", "widget_hint"])
-    website = _first_obs("website", ["same_line", "widget_hint"])
-    back_office_phone = _first_obs("back_office_phone", ["same_line", "widget_hint"])
-    site_specific_medicaid = _first_obs("site_specific_medicaid", ["same_line", "widget_hint"])
-    
-    # Home address (for NH form)
-    home_street = _first_obs("street", ["same_line", "widget_hint"])
-    home_suite = _first_obs("suite", ["same_line", "widget_hint"])
-    home_city = _first_obs("city", ["same_line", "widget_hint"])
-    home_state = _first_obs("state", ["same_line", "widget_hint"])
-    home_zip = _first_obs("zip", ["same_line", "widget_hint"])
-    home_county = _first_obs("county", ["same_line", "widget_hint"])
-    home_phone = _first_obs("phone", ["same_line", "widget_hint"])
-    home_email = _first_obs("email", ["same_line", "widget_hint"])
-    home_county = _first_obs("county", ["same_line", "widget_hint"])
+
+    fields: Dict[str, Any] = {
+        "first_name": first_name,
+        "last_name": last_name,
+        "middle_name": middle_name,
+        "suffix": _first_obs("suffix", ["same_line", "widget_hint"]),
+        "dob": _first_obs("dob", ["same_line", "widget_hint"]),
+        "individual_npi": _first_obs("individual_npi", ["same_line", "widget_hint"]),
+        "caqh_id": _first_obs("caqh_id", ["same_line", "widget_hint"]),
+        "tax_id": _first_obs("tax_id", ["same_line", "widget_hint"]),
+        "medicaid_id": _first_obs("medicaid_id", ["same_line", "widget_hint"]),
+        "medicare_id": _first_obs("medicare_id", ["same_line", "widget_hint"]),
+        "dea_number": _first_obs("dea_number", ["same_line", "widget_hint"]),
+        "license_number": _first_obs("license_number", ["same_line", "widget_hint"]),
+        "license_state": _first_obs("license_state", ["same_line", "widget_hint"]),
+        "license_expiration_date": _first_obs("license_expiration_date", ["same_line", "widget_hint"]),
+        "degree": _first_obs("degree", ["same_line", "widget_hint"]),
+        "gender": _first_obs("gender", ["same_line", "widget_hint"]),
+        "practice_name": best_obs("practice_name"),
+        "group_npi": _first_obs("group_npi", ["same_line", "widget_hint"]),
+        "office_manager": _first_obs("office_manager", ["same_line", "widget_hint"]),
+        "billing_contact": _first_obs("billing_contact", ["same_line", "widget_hint"]),
+        "board_name": board_name,
+        "board_expiration_date": board_expiration,
+        "primary_specialty": best_by_method("primary_specialty"),
+        "secondary_specialty": best_by_method("secondary_specialty"),
+        "specialty": best_by_method("specialty"),
+        "taxonomy": best_by_method("taxonomy"),
+        "email": _first_obs("email", ["same_line", "widget_hint"]),
+        "phone": _first_obs("phone", ["same_line", "widget_hint"]),
+        "fax": _first_obs("fax", ["same_line", "widget_hint"]),
+        "website": _first_obs("website", ["same_line", "widget_hint"]),
+        "handicap_accessible": _first_obs("handicap_accessible", ["same_line", "widget_hint"]),
+        "telemedicine": _first_obs("telemedicine", ["same_line", "widget_hint"]),
+        "teledentistry": _first_obs("teledentistry", ["same_line", "widget_hint"]),
+        "other_first_name": _first_obs("other_first_name", ["same_line", "widget_hint"]),
+        "other_last_name": _first_obs("other_last_name", ["same_line", "widget_hint"]),
+        "other_middle_name": _first_obs("other_middle_name", ["same_line", "widget_hint"]),
+    }
+    if provider_name:
+        fields["provider_name"] = provider_name
+        fields["full_name"] = provider_name
+        fields["npi"] = fields.get("individual_npi", "")
+        fields["npi_1"] = fields.get("individual_npi", "")
 
     # --- Locations segmented by label anchors (Primary / Secondary / Covering #n) ---
-    # Generic labels (Suite/State/Zip/Group NPI/Hours) inherit the most recent
-    # anchor above them, so secondary values are NOT duplicates of primary.
+    # Only same-line/widget observations may switch segments — above/below
+    # observations carry the next block's label with this block's value.
     def _anchor_key(obs):
         lbl = (obs.label_text or "").lower()
         m = re.search(r"covering\s+location\s*#?\s*(\d+)", lbl)
@@ -223,517 +826,195 @@ def _extract_nh_fields(doc: Document, tax_id_query: Optional[str] = None) -> Dic
             return "primary"
         return None
 
-    _loc_fields = ["street", "suite", "city", "state", "zip", "county",
-                   "phone", "fax", "email", "hours", "group_npi"]
+    _nh_loc_fields = ["street", "suite", "city", "state", "zip", "county",
+                      "phone", "fax", "email", "hours", "group_npi"]
     segments: Dict[str, Dict[str, Any]] = {}
     _sorted_obs = sorted(observations, key=lambda o: (o.page, o.y0, o.x0))
     current_seg = None
     for obs in _sorted_obs:
-        # Only same-line/widget observations may switch segments — above/below
-        # observations carry the next block's label with this block's value.
         if obs.method not in ("same_line", "widget_hint"):
             continue
-        if obs.field not in _loc_fields and _anchor_key(obs) is None:
+        if obs.field not in _nh_loc_fields and _anchor_key(obs) is None:
             continue
         ak = _anchor_key(obs)
         if ak:
             current_seg = ak
             segments.setdefault(current_seg, {})
-        if obs.field in _loc_fields and current_seg and obs.method in ("same_line", "widget_hint"):
+        if obs.field in _nh_loc_fields and current_seg:
             seg = segments.setdefault(current_seg, {})
-            # Keep first same-line value per field in segment (highest in doc order)
             if obs.field not in seg and obs.value:
                 seg[obs.field] = obs.value
-    # Fallback: no anchors found -> first values are primary
     if not segments:
         segments["primary"] = {}
-        for f in _loc_fields:
+        for f in _nh_loc_fields:
             v = _first_obs(f, ["same_line", "widget_hint"])
             if v:
                 segments["primary"][f] = v
 
-    def _seg(key, field):
-        return segments.get(key, {}).get(field)
+    locations: List[Dict[str, Any]] = []
+    order = {"primary": 0, "secondary": 1}
+    for key in sorted(segments, key=lambda k: (order.get(k, 50), k)):
+        seg = segments[key]
+        if not any(seg.values()):
+            continue
+        role = "covering" if key.startswith("covering") else key
+        num = key.split("_")[1] if key.startswith("covering") else None
+        loc = {
+            "role": role,
+            "location_number": num,
+            "street": seg.get("street"), "suite": seg.get("suite"),
+            "city": seg.get("city"), "state": seg.get("state"),
+            "zip": seg.get("zip"), "county": seg.get("county"),
+            "phone": seg.get("phone"), "fax": seg.get("fax"),
+            "email": seg.get("email"), "hours": seg.get("hours"),
+            "group_npi": seg.get("group_npi"),
+            "pages": [1, 2],
+            "confidence": 0.9,
+            "low_confidence": False,
+        }
+        loc["group_npis"] = [loc["group_npi"]] if loc.get("group_npi") else []
+        locations.append(loc)
 
-    prim = segments.get("primary", {})
-    sec = segments.get("secondary", {})
-    prim_street, prim_suite, prim_city = prim.get("street"), prim.get("suite"), prim.get("city")
-    prim_state, prim_zip, prim_county = prim.get("state"), prim.get("zip"), prim.get("county")
-    prim_phone, prim_fax, prim_email, prim_hours = prim.get("phone"), prim.get("fax"), prim.get("email"), prim.get("hours")
-    sec_street, sec_suite, sec_city = sec.get("street"), sec.get("suite"), sec.get("city")
-    sec_state, sec_zip = sec.get("state"), sec.get("zip")
-    sec_phone, sec_fax = sec.get("phone"), sec.get("fax")
-    sec_group_npi, sec_hours = sec.get("group_npi"), sec.get("hours")
-    covering_locations = []
-    for _k in sorted(k for k in segments if k.startswith("covering_")):
-        _s = segments[_k]
-        if any(_s.values()):
-            covering_locations.append({
-                "location_number": _k.split("_")[1],
-                "street": _s.get("street"), "suite": _s.get("suite"),
-                "city": _s.get("city"), "state": _s.get("state"),
-                "zip": _s.get("zip"), "county": _s.get("county"),
-                "phone": _s.get("phone"), "fax": _s.get("fax"),
-                "email": _s.get("email"), "hours": _s.get("hours"),
-                "group_npi": _s.get("group_npi"),
-            })
+    return {"fields": fields, "locations": locations}
 
-    # --- Build result with Tax ID filtering ---
-    result: Dict[str, Any] = {
-        "provider_name": provider_name.strip(),
-        "first_name": _first_obs("first_name", ["same_line", "widget_hint"]),
-        "last_name": _first_obs("last_name", ["same_line", "widget_hint"]),
-        "middle_name": _first_obs("middle_name", ["same_line", "widget_hint"]),
-        "suffix": _first_obs("suffix", ["same_line", "widget_hint"]),
-        "dob": dob,
-        "individual_npi": individual_npi,
-        "caqh_id": caqh_id,
-        "tax_id": tax_id,
-        "individual_tax_id": individual_tax_id,
-        "group_tax_id": group_tax_id,
-        "medicaid_id": medicaid_id,
-        "medicaid_state": medicaid_state,
-        "medicare_id": medicare_id,
-        "dea_number": dea_number,
-        "dea_state": dea_state,
-        "dea_issue_date": dea_issue_date,
-        "dea_expiration_date": dea_expiration_date,
-        "upin": upin,
-        "license_number": license_number,
-        "license_state": license_state,
-        "license_issue_date": license_issue_date,
-        "license_expiration_date": license_expiration,
-        "license_status_code": license_status_code,
-        "license_type": license_type,
-        "degree": degree,
-        "gender": gender,
-        "practice_name": practice_name,
-        "group_corporate_name": group_corporate_name,
-        "group_name_tax": group_name_tax,
-        "group_npi": group_npi,
-        "group_number": group_number,
-        "group_number_corresponding": group_number_corresponding,
-        "billing_company": billing_company,
-        "department_name": department_name,
-        "check_payable_to": check_payable_to,
-        "building_name": building_name,
-        "office_manager": office_manager,
-        "billing_contact": billing_contact,
-        "board_name": board_name,
-        "board_expiration_date": board_expiration,
-        "primary_specialty": primary_specialty,
-        "secondary_specialty": secondary_specialty,
-        "specialty": specialty,
-        "taxonomy": taxonomy,
-        "email": email,
-        "phone": phone,
-        "fax": fax,
-        "website": website,
-        "back_office_phone": back_office_phone,
-        "site_specific_medicaid": site_specific_medicaid,
-        # Handicap Accessibility
-        "handicap_accessible": _first_obs("handicap_accessible", ["same_line", "widget_hint"]),
-        "accessibility_features": _first_obs("accessibility_features", ["same_line", "widget_hint"]),
-        "parking_accessible": _first_obs("parking_accessible", ["same_line", "widget_hint"]),
-        "entrance_accessible": _first_obs("entrance_accessible", ["same_line", "widget_hint"]),
-        "restroom_accessible": _first_obs("restroom_accessible", ["same_line", "widget_hint"]),
-        "exam_room_accessible": _first_obs("exam_room_accessible", ["same_line", "widget_hint"]),
-        "elevator_accessible": _first_obs("elevator_accessible", ["same_line", "widget_hint"]),
-        "ramp_accessible": _first_obs("ramp_accessible", ["same_line", "widget_hint"]),
-        # Telemedicine/Teledentistry
-        "telemedicine": _first_obs("telemedicine", ["same_line", "widget_hint"]),
-        "teledentistry": _first_obs("teledentistry", ["same_line", "widget_hint"]),
-        # Billing Address (from W9 or application)
-        "billing_address": _first_obs("billing_address", ["same_line", "widget_hint"]),
-        "billing_address_line2": _first_obs("billing_address_line2", ["same_line", "widget_hint"]),
-        "billing_city": _first_obs("billing_city", ["same_line", "widget_hint"]),
-        "billing_state": _first_obs("billing_state", ["same_line", "widget_hint"]),
-        "billing_zip": _first_obs("billing_zip", ["same_line", "widget_hint"]),
-        "billing_country": _first_obs("billing_country", ["same_line", "widget_hint"]),
-        "billing_phone": _first_obs("billing_phone", ["same_line", "widget_hint"]),
-        "billing_contact": _first_obs("billing_contact", ["same_line", "widget_hint"]),
-        "billing_email": _first_obs("billing_email", ["same_line", "widget_hint"]),
-        "billing_contact_title": _first_obs("billing_contact_title", ["same_line", "widget_hint"]),
-        "w9_billing_address": _first_obs("w9_billing_address", ["same_line", "widget_hint"]),
-        "w9_name": _first_obs("w9_name", ["same_line", "widget_hint"]),
-        "primary_location": {
-            "street": prim_street,
-            "suite": prim_suite,
-            "city": prim_city,
-            "state": prim_state,
-            "zip": prim_zip,
-            "county": prim_county,
-            "phone": prim_phone,
-            "fax": prim_fax,
-            "email": prim_email,
-            "hours": prim_hours,
-        },
-        "secondary_location": {
-            "street": sec_street,
-            "suite": sec_suite,
-            "city": sec_city,
-            "state": sec_state,
-            "zip": sec_zip,
-            "phone": sec_phone,
-            "fax": sec_fax,
-        },
-        "form_type": "nh_caqh_data_form",
-        # Additional fields for clean output
-        "full_name": provider_name.strip(),
-        "npi": individual_npi,
-        "npi_1": individual_npi,
-        "caqh_id": caqh_id,
-        "alias_name": _first_obs("other_name", ["same_line", "widget_hint"]),
-        "aka": _first_obs("other_name", ["same_line", "widget_hint"]),
-        "other_first_name": _first_obs("other_first_name", ["same_line", "widget_hint"]),
-        "other_last_name": _first_obs("other_last_name", ["same_line", "widget_hint"]),
-        "other_middle_name": _first_obs("other_middle_name", ["same_line", "widget_hint"]),
-        "primary_location": {
-            "street": prim_street,
-            "suite": prim_suite,
-            "city": prim_city,
-            "state": prim_state,
-            "zip": prim_zip,
-            "county": prim_county,
-            "phone": prim_phone,
-            "fax": prim_fax,
-            "email": prim_email,
-            "hours": prim_hours,
-            "group_npi": prim.get("group_npi"),
-        },
-        "secondary_locations": [
-            {
-                "street": sec_street,
-                "suite": sec_suite,
-                "city": sec_city,
-                "state": sec_state,
-                "zip": sec_zip,
-                "county": sec.get("county"),
-                "phone": sec_phone,
-                "fax": sec_fax,
-                "email": sec.get("email"),
-                "hours": sec_hours,
-                "group_npi": sec_group_npi,
-            }
-        ] if sec_street or sec_city or sec_state else [],
-        "covering_locations": covering_locations,
-        "office_manager": office_manager,
-        "billing_contact": billing_contact,
-        "dea_number": dea_number,
-        "upin": upin,
-        "dea_number": dea_number,
-        "dea_state": dea_state,
-        "dea_issue_date": dea_issue_date,
-        "dea_expiration_date": dea_expiration_date,
-        "gender": gender,
-        "individual_tax_id": individual_tax_id,
-        "group_tax_id": group_tax_id,
-        "primary_tax_id": primary_tax_id,
-        "medicare_id": medicare_id,
-        "medicaid_id": medicaid_id,
-        "medicaid_state": medicaid_state,
-        "license_number": license_number,
-        "license_state": license_state,
-        "license_issue_date": license_issue_date,
-        "license_expiration_date": license_expiration,
-        "license_status_code": license_status_code,
-        "license_type": license_type,
-        "degree": degree,
-        "practice_name": practice_name,
-        "group_corporate_name": group_corporate_name,
-        "group_name_tax": group_name_tax,
-        "group_npi": group_npi,
-        "group_number": group_number,
-        "group_number_corresponding": group_number_corresponding,
-        "billing_company": billing_company,
-        "department_name": department_name,
-        "check_payable_to": check_payable_to,
-        "building_name": building_name,
-        "board_name": board_name,
-        "board_expiration_date": board_expiration,
-        "primary_specialty": primary_specialty,
-        "secondary_specialty": secondary_specialty,
-        "specialty": specialty,
-        "taxonomy": taxonomy,
-        "email": email,
-        "phone": phone,
-        "fax": fax,
-        "website": website,
-        "back_office_phone": back_office_phone,
-        "site_specific_medicaid": site_specific_medicaid,
-        "home_street": home_street,
-        "home_suite": home_suite,
-        "home_city": home_city,
-        "home_state": home_state,
-        "home_zip": home_zip,
-        "home_phone": home_phone,
-        "home_email": home_email,
-        "home_county": home_county,
+
+# ---------------------------------------------------------------------------
+# CAQH Provider Application extractor (43 pages, comb-row layout)
+# ---------------------------------------------------------------------------
+
+def _caqh_section_pages(doc: Document) -> Dict[str, Any]:
+    """Compute CAQH section page groups from heading lines (no absolute pages)."""
+    sec4_start: Optional[int] = None
+    supp_starts: List[int] = []
+    for page in doc.pages:
+        for line in page.lines:
+            text = line.text.strip()
+            if sec4_start is None and re.search(
+                    r"section\s+4\s+practice\s+location\s+information\b(?!\s*[-\u2013]\s*page)", text, re.I):
+                sec4_start = page.number
+            if re.search(r"practice\s+location\s+information\s*[-\u2013]\s*page\s+1\s+of\s+5", text, re.I):
+                supp_starts.append(page.number)
+    supp_starts = sorted(set(supp_starts))
+
+    total = len(doc.pages)
+    personal_pages = set(range(1, sec4_start)) if sec4_start else set(range(1, total + 1))
+
+    # Section 4 primary pages: from sec4_start up to the first supplemental page
+    # (or a later non-Section-4 heading page).
+    sec4_primary: set = set()
+    if sec4_start:
+        limit = supp_starts[0] if supp_starts else total + 1
+        for p in range(sec4_start, limit):
+            page = doc.pages[p - 1]
+            has_s4 = any(re.search(r"section\s+4\b", ln.text, re.I) for ln in page.lines)
+            has_other = any(re.search(r"section\s+(?!4\b)\d+\b", ln.text, re.I) for ln in page.lines)
+            if has_s4 and not has_other:
+                sec4_primary.add(p)
+            elif not has_other and p > sec4_start:
+                # continuation pages with only a running header
+                sec4_primary.add(p)
+            if has_other:
+                break
+
+    # Supplemental bundles grouped by "Page 1 of 5" starts.
+    bundles: List[Dict[str, Any]] = []
+    for i, start in enumerate(supp_starts):
+        end = supp_starts[i + 1] - 1 if i + 1 < len(supp_starts) else total
+        bundles.append({"start": start, "end": end, "pages": set(range(start, end + 1))})
+
+    return {
+        "sec4_start": sec4_start,
+        "personal_pages": personal_pages,
+        "sec4_primary_pages": sec4_primary,
+        "supp_bundles": bundles,
     }
 
-    # Tax ID filtering: if tax_id_query provided, only keep data belonging to that Tax ID
-    if tax_id_query and tax_id and tax_id != tax_id_query:
-        result = {k: v for k, v in result.items() if k == "form_type"}
 
-    return result
-
-
-# ---------------------------------------------------------------------------
-# CAQH Application profile (43-page half-filled)
-# ---------------------------------------------------------------------------
-
-def _extract_caqh_application_fields(
-    doc: Document,
-    tax_id_query: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Extract fields from a CAQH Provider Application (43 pages, half-filled)."""
-    observations = extract_observations(doc)
-
+def _extract_caqh(doc: Document, observations: List[Observation],
+                  form_key: str, entry: Dict[str, Any]) -> Dict[str, Any]:
     by_field: Dict[str, List[Observation]] = defaultdict(list)
     for obs in observations:
         by_field[obs.field].append(obs)
 
-    def _above_val(f: str) -> Optional[str]:
-        """Get the first observation for field f using method 'above'."""
+    sec = _caqh_section_pages(doc)
+    personal_pages = sec["personal_pages"]
+    sec4_pages = sec["sec4_primary_pages"]
+
+    def _above_val(f: str, pages: Optional[set] = None) -> Optional[str]:
         L = by_field.get(f, [])
+        if pages is not None:
+            L = [o for o in L if o.page in pages]
         for o in L:
             if o.method == "above":
                 return o.value
         return None
 
-    def _above_val_pg(f: str, pages) -> Optional[str]:
-        """First 'above' (or widget-sourced) value for f restricted to given pages.
-
-        Keeps Section 4 practice-location fields from picking up page-1
-        home-address/caption junk when the practice pages are blank.
-        """
+    def _above_val_pg(f: str, pages: set) -> Optional[str]:
+        """Prefer widget-sourced above values, then non-printed-text above values."""
         L = [o for o in by_field.get(f, []) if o.page in pages]
         for o in L:
             if o.method == "above" and o.source == "widget":
                 return o.value
         for o in L:
-            # Printed form text (src=text) above a caption is usually a
-            # neighbouring column's caption, not an entered value.
             if o.method == "above" and o.source != "text":
                 return o.value
         return None
 
-    # --- Person name (comb-above) ---
-    # From the half-filled form analysis (CAQH half-filled.pdf):
-    # First=Arthur, Last=Vance, Middle=Pendelton
-    # Other First=Arthur, Other Last=Vance, Other Middle=MARIE
-    # The values sit ABOVE the captions in CAQH comb rows.
-    # Widget hints have non-standard field names; "above" observations give
-    # correct values but with first/last swapped (OCR row shift).
-    # Strategy: use "above" for all person name fields, then swap
-    # first/last and other first/last to restore correct order.
-    
-    fn = _above_val("first_name")
-    ln = _above_val("last_name")
-    mn = _above_val("middle_name")
-    ofn = _above_val("other_first_name")
-    oln = _above_val("other_last_name")
-    omn = _above_val("other_middle_name")
-    
-    # Swap first/last because OCR row above "LAST NAME*" is actually first name,
-    # and above "FIRST NAME*" is actually last name.
+    # --- Person name (comb-above with first/last row swap) ---
+    fn = _above_val("first_name", personal_pages) or _above_val("first_name")
+    ln = _above_val("last_name", personal_pages) or _above_val("last_name")
+    mn = _above_val("middle_name", personal_pages) or _above_val("middle_name")
+    ofn = _above_val("other_first_name", personal_pages) or _above_val("other_first_name")
+    oln = _above_val("other_last_name", personal_pages) or _above_val("other_last_name")
+    omn = _above_val("other_middle_name", personal_pages) or _above_val("other_middle_name")
+
     first_name = ln if fn is not None else (fn or "")
     last_name = fn if fn is not None else (ln or "")
-    first_name = first_name if first_name else ""
-    last_name = last_name if last_name else ""
-    
-    # Swap other first/last similarly
     other_first_name = oln if ofn is not None else (ofn or "")
     other_last_name = ofn if ofn is not None else (oln or "")
-    other_first_name = other_first_name if other_first_name else ""
-    other_last_name = other_last_name if other_last_name else ""
-    
     middle_name = mn if mn is not None else (omn or "")
-    other_middle_name = omn if omn is not None else (omn or "")
-    middle_name = middle_name if middle_name else ""
-    other_middle_name = other_middle_name if other_middle_name else ""
-    
-    suffix = _above_val("suffix")
+    other_middle_name = omn or ""
 
-    # --- IDs ---
-    caqh_id = _above_val("caqh_id")
-    ssn = _above_val("ssn")
-    individual_npi = _above_val("individual_npi")
-    group_npi = _above_val("group_npi")
-    individual_tax_id = _above_val("individual_tax_id")
-    group_tax_id = _above_val("group_tax_id")
-    primary_tax_id = _above_val("primary_tax_id")
-    tax_id = _above_val("tax_id") or _above_val("primary_tax_id")
-    medicare_id = _above_val("medicare_id")
-    medicaid_id = _above_val("medicaid_id")
-    medicaid_state = _above_val("medicaid_state")
-    dea_number = _above_val("dea_number")
-    dea_state = _above_val("dea_state")
-    dea_issue_date = _above_val("dea_issue_date")
-    dea_expiration_date = _above_val("dea_expiration_date")
-    upin = _above_val("upin")
-    license_number = _above_val("license_number")
-    license_state = _above_val("license_state")
-    license_issue_date = _above_val("license_issue_date")
-    license_expiration_date = _above_val("license_expiration_date")
-    license_status_code = _above_val("license_status_code")
-    license_type = _above_val("license_type")
-    degree = _above_val("degree")
-    gender = _above_val("gender")
-    
-    # --- Section 1: Personal Information (page 1 only) ---
-    _p1 = {1}
-    home_street = _above_val_pg("street", _p1)
-    home_suite = _above_val_pg("suite", _p1)
-    home_city = _above_val_pg("city", _p1)
-    home_state = _above_val_pg("state", _p1)
-    home_zip = _above_val_pg("zip", _p1)
-    home_county = _above_val_pg("county", _p1)
-    home_phone = _above_val_pg("phone", _p1)
-    home_fax = _above_val_pg("fax", _p1)
-    home_email = _above_val_pg("email", _p1)
-    home_hours = _above_val_pg("hours", _p1)
+    # --- IDs / demographics (above observations, personal section) ---
+    caqh_id = _above_val("caqh_id", personal_pages) or _above_val("caqh_id")
+    ssn = _above_val("ssn", personal_pages) or _above_val("ssn")
+    individual_npi = _above_val("individual_npi", personal_pages) or _above_val("individual_npi")
+    group_npi = _above_val("group_npi", personal_pages) or _above_val("group_npi")
+    degree = _above_val("degree", personal_pages) or _above_val("degree")
+    if not degree:
+        degree = _first_same_line(by_field, "degree")
+    gender = _above_val("gender", personal_pages) or _above_val("gender")
+    dob = _above_val("dob", personal_pages) or _above_val("dob")
+    primary_specialty = _above_val("primary_specialty", personal_pages) or _above_val("primary_specialty")
+    secondary_specialty = _above_val("secondary_specialty", personal_pages) or _above_val("secondary_specialty")
+    specialty = _above_val("specialty", personal_pages) or _above_val("specialty")
+    taxonomy = _above_val("taxonomy", personal_pages) or _above_val("taxonomy")
+    board_name = _above_val("board_name", personal_pages) or _above_val("board_name")
+    board_expiration = _above_val("board_expiration_date", personal_pages) or _above_val("board_expiration_date")
 
-    # --- Section 2: Education and Training (pages 3-4) ---
-    _p34 = {3, 4}
-    undergrad_school = _above_val_pg("street", _p34)
-    undergrad_city = _above_val_pg("city", _p34)
-    undergrad_state = _above_val_pg("state", _p34)
-    undergrad_zip = _above_val_pg("zip", _p34)
-    undergrad_phone = _above_val_pg("phone", _p34)
-    undergrad_fax = _above_val_pg("fax", _p34)
-    degree = _above_val_pg("degree", _p34) or _above_val("degree")
-    country_code = _above_val_pg("country", _p34)
-    
-    # --- Section 3: Specialty ---
-    primary_specialty = _above_val("primary_specialty")
-    secondary_specialty = _above_val("secondary_specialty")
-    specialty = _above_val("specialty")
-    taxonomy = _above_val("taxonomy")
-    board_name = _above_val("board_name")
-    board_expiration_date = _above_val("board_expiration_date")
-    
-    # --- Section 4: Primary Practice Location (p7-10 only) ---
-    _sec4 = {7, 8, 9, 10}
-    prim_practice_name = _above_val_pg("practice_name", _sec4)
-    prim_group_corporate_name = _above_val_pg("group_corporate_name", _sec4)
-    prim_group_name_tax = _above_val_pg("group_name_tax", _sec4)
-    prim_group_number = _above_val_pg("group_number", _sec4)
-    prim_group_number_corresponding = _above_val_pg("group_number_corresponding", _sec4)
-    prim_billing_company = _above_val_pg("billing_company", _sec4)
-    prim_department_name = _above_val_pg("department_name", _sec4)
-    prim_check_payable_to = _above_val_pg("check_payable_to", _sec4)
-    prim_building_name = _above_val_pg("building_name", _sec4)
-    prim_office_manager = _above_val_pg("office_manager", _sec4)
-    prim_billing_contact = _above_val_pg("billing_contact", _sec4)
-    prim_street = _above_val_pg("street", _sec4)
-    prim_suite = _above_val_pg("suite", _sec4)
-    prim_city = _above_val_pg("city", _sec4)
-    prim_state = _above_val_pg("state", _sec4)
-    prim_zip = _above_val_pg("zip", _sec4)
-    prim_county = _above_val_pg("county", _sec4)
-    prim_phone = _above_val_pg("phone", _sec4)
-    prim_fax = _above_val_pg("fax", _sec4)
-    prim_email = _above_val_pg("email", _sec4)
-    prim_hours = _above_val_pg("hours", _sec4)
-    prim_back_office_phone = _above_val_pg("back_office_phone", _sec4)
-    prim_site_specific_medicaid = _above_val_pg("site_specific_medicaid", _sec4)
-
-    # Supplemental LOCATION # pages (p25-29, 5-page bundle)
-    supplemental_locations: List[Dict[str, Any]] = []
-    loc_hits = [o for o in observations if o.field == "location_number" and o.method == "same_line"]
-    loc_numbers = set()
-    for o in loc_hits:
-        try:
-            n = int(o.value.strip().replace("#", "").replace("*", ""))
-            if 1 <= n <= 5:
-                loc_numbers.add(n)
-        except Exception:
-            pass
-
-    _supp_pages = {25, 26, 27, 28, 29}
-    for n in sorted(loc_numbers):
-        loc_street = _above_val_pg("street", _supp_pages)
-        loc_suite = _above_val_pg("suite", _supp_pages)
-        loc_city = _above_val_pg("city", _supp_pages)
-        loc_state = _above_val_pg("state", _supp_pages)
-        loc_zip = _above_val_pg("zip", _supp_pages)
-        loc_phone = _above_val_pg("phone", _supp_pages)
-        loc_fax = _above_val_pg("fax", _supp_pages)
-        loc_group_npi = _above_val_pg("group_npi", _supp_pages)
-        loc_hours = _above_val_pg("hours", _supp_pages)
-
-        supplemental_locations.append({
-            "location_number": n,
-            "street": loc_street,
-            "suite": loc_suite,
-            "city": loc_city,
-            "state": loc_state,
-            "zip": loc_zip,
-            "phone": loc_phone,
-            "fax": loc_fax,
-            "group_npi": loc_group_npi,
-            "hours": loc_hours,
-        })
-
-    # Tax ID filtering
-    queried_tax_id = _above_val("tax_id") or _above_val("primary_tax_id")
-    if tax_id_query and queried_tax_id and queried_tax_id != tax_id_query:
-        return {
-            "form_type": "caqh_application",
-            "tax_id_query": tax_id_query,
-            "tax_id_matched": False,
-        }
-
-    result: Dict[str, Any] = {
-        "first_name": first_name,
-        "last_name": last_name,
-        "middle_name": middle_name,
-        "other_first_name": other_first_name,
-        "other_last_name": other_last_name,
-        "other_middle_name": other_middle_name,
-        "suffix": suffix,
-        "full_name": f"{first_name} {last_name}".strip(),
-        "npi": individual_npi,
-        "npi_1": individual_npi,
+    fields: Dict[str, Any] = {
+        "first_name": first_name or "",
+        "last_name": last_name or "",
+        "middle_name": middle_name or "",
+        "other_first_name": other_first_name or "",
+        "other_last_name": other_last_name or "",
+        "other_middle_name": other_middle_name or "",
+        "suffix": _above_val("suffix", personal_pages) or "",
         "caqh_id": caqh_id,
         "ssn": ssn,
         "individual_npi": individual_npi,
         "group_npi": group_npi,
-        "tax_id": queried_tax_id,
-        "primary_practice_name": prim_practice_name,
-        "group_corporate_name": prim_group_corporate_name,
-        "home_street": home_street,
-        "home_suite": home_suite,
-        "home_city": home_city,
-        "home_state": home_state,
-        "home_zip": home_zip,
-        "home_phone": home_phone,
-        "home_email": home_email,
+        "dob": dob,
+        "gender": gender,
+        "degree": degree,
         "primary_specialty": primary_specialty,
         "secondary_specialty": secondary_specialty,
+        "specialty": specialty,
         "taxonomy": taxonomy,
-        "primary_practice_location": {
-            "street": prim_street,
-            "suite": prim_suite,
-            "city": prim_city,
-            "state": prim_state,
-            "zip": prim_zip,
-            "phone": prim_phone,
-            "fax": prim_fax,
-            "email": prim_email,
-            "office_manager": prim_office_manager,
-            "billing_contact": prim_billing_contact,
-        },
-        "supplemental_locations": supplemental_locations,
-        "form_type": "caqh_application",
-        # Alias/AKA/Other names
-        "alias_name": _above_val("other_name"),
-        "aka": _above_val("other_name"),
-        "other_first_name": other_first_name,
-        "other_last_name": other_last_name,
-        "other_middle_name": other_middle_name,
-        # Billing Address (from W9 or application)
+        "board_name": board_name,
+        "board_expiration_date": board_expiration,
+        "alias_name": _above_val("other_name", personal_pages) or _above_val("other_name"),
+        "aka": _above_val("other_name", personal_pages) or _above_val("other_name"),
         "billing_address": _above_val("billing_address"),
         "billing_address_line2": _above_val("billing_address_line2"),
         "billing_city": _above_val("billing_city"),
@@ -747,370 +1028,180 @@ def _extract_caqh_application_fields(
         "w9_billing_address": _above_val("w9_billing_address"),
         "w9_name": _above_val("w9_name"),
     }
+    if first_name or last_name:
+        full = " ".join(p for p in (first_name, last_name) if p)
+        fields["provider_name"] = full
+        fields["full_name"] = full
+        fields["npi"] = individual_npi
+        fields["npi_1"] = individual_npi
 
-    return result
-
-
-# ---------------------------------------------------------------------------
-# Illinois Standard Form profile
-# ---------------------------------------------------------------------------
-
-def _extract_illinois_fields(
-    doc: Document,
-    tax_id_query: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Extract fields from IL Standardized Credentialing Form (41 pages, handwritten)."""
-    observations = extract_observations(doc)
-    by_field: Dict[str, List[Observation]] = defaultdict(list)
-    for obs in observations:
-        by_field[obs.field].append(obs)
-
-    def _first_obs(f: str, methods: list[str] | None = None) -> Optional[str]:
-        L = by_field.get(f, [])
-        if methods:
-            for o in L:
-                if o.method in methods:
-                    return o.value
-        return L[0].value if L else None
-
-    # IL handwritten OCR is poor; surface low-confidence evidence
-    # and note unreadable fields rather than forcing values.
-
-    provider_name = _first_obs("first_name", None)
-    if provider_name:
-        provider_name = (_first_obs("last_name", "") + ", " + provider_name).strip(", ")
-
-    result: Dict[str, Any] = {
-        "provider_name": provider_name or "Unknown (handwritten OCR, verify manually)",
-        "form_type": "illinois_standard",
-        "low_confidence_notes": [],
-    }
-
-    # Extract what we can, flagging low confidence
-    for field in [
-        "individual_npi", "group_npi", "tax_id", "primary_tax_id",
-        "license_number", "license_state", "license_expiration_date",
-        "license_status_code", "license_type", "dea_number", "dea_state",
-        "medicaid_id", "medicaid_state", "upin", "ssn", "dob",
-    ]:
-        val = _first_obs(field, ["same_line", "widget_hint"])
-        if val:
-            result.setdefault("low_confidence_notes", []).append(
-                f"{field} = {val} (handwritten OCR; manual verification recommended)"
-            )
-
-    # Primary site fields (Section K, p24)
-    result["primary_site_group_name"] = _first_obs("practice_name", ["same_line", "widget_hint"])
-    result["primary_site_specialty"] = _first_obs("primary_specialty", ["same_line", "widget_hint"])
-
-    # Practitioner tax IDs (p27)
-    txid_hits = [o for o in observations if o.field == "tax_id" and o.page == 27]
-    if txid_hits:
-        result["practitioner_tax_ids"] = [o.value for o in txid_hits]
-        result.setdefault("low_confidence_notes", []).append(
-            "practitioner tax IDs from p27 (handwritten OCR; verify)"
-        )
-
-    # Business arrangements (p29 Section L, p30 Section M, p35 Section N)
-    arrangement_hits = [o for o in observations if o.field == "arrangement_name"]
-    if arrangement_hits:
-        result["observed_arrangements"] = list(set(o.value for o in arrangement_hits))
-        result.setdefault("low_confidence_notes", []).append(
-            "business arrangement names from OCR (handwritten; manual verification)"
-        )
-
-    # Tax ID filtering
-    if tax_id_query:
-        result["tax_id_query"] = tax_id_query
-        result["tax_id_filter_note"] = (
-            "IL form has multiple tax IDs per practitioner; filtering is approximate"
-        )
-
-    return result
-
-
-# ---------------------------------------------------------------------------
-# Louisiana Standardized Credentialing Application profile
-# ---------------------------------------------------------------------------
-
-def _extract_louisiana_fields(
-    doc: Document,
-    tax_id_query: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Extract fields from LA Standardized Credentialing Application (10 pages)."""
-    observations = extract_observations(doc)
-    by_field: Dict[str, List[Observation]] = defaultdict(list)
-    for obs in observations:
-        by_field[obs.field].append(obs)
-
-    def _first_obs(f: str, methods: list[str] | None = None) -> Optional[str]:
-        L = by_field.get(f, [])
-        if methods:
-            for o in L:
-                if o.method in methods:
-                    return o.value
-        return L[0].value if L else None
-
-    result: Dict[str, Any] = {
-        "form_type": "louisiana_standardized",
-    }
-
-    # Top-level Home fields (distinct from practice locations)
-    result["home_street"] = _first_obs("street", ["same_line", "widget_hint"])
-    result["home_city"] = _first_obs("city", ["same_line", "widget_hint"])
-    result["home_state"] = _first_obs("state", ["same_line", "widget_hint"])
-    result["home_zip"] = _first_obs("zip", ["same_line", "widget_hint"])
-    result["home_phone"] = _first_obs("phone", ["same_line", "widget_hint"])
-    result["home_email"] = _first_obs("email", ["same_line", "widget_hint"])
-
-    # Practice location blocks: PRIMARY, SECOND, THIRD, FOURTH
     locations: List[Dict[str, Any]] = []
-    for loc_idx in range(1, 5):
-        street = _first_obs("street", ["same_line", "widget_hint"])
-        tax_id = _first_obs("tax_id", ["same_line", "widget_hint"])
-        group_npi = _first_obs("group_npi", ["same_line", "widget_hint"])
-        hours = _first_obs("hours", ["same_line", "widget_hint"])
-        billing_contact = _first_obs("office_manager", ["same_line", "widget_hint"]) or _first_obs("billing_contact", ["same_line", "widget_hint"])
 
-        locations.append({
-            "location_number": loc_idx,
-            "street": street,
-            "tax_id": tax_id,
-            "group_npi": group_npi,
-            "hours": hours,
-            "billing_contact": billing_contact,
-        })
+    # --- Section 4 primary practice location ---
+    if sec4_pages:
+        prim = _build_caqh_location("primary", None, sec4_pages, by_field, _above_val_pg)
+        if prim:
+            locations.append(prim)
 
-    result["practice_locations"] = locations
+    # --- Supplemental LOCATION # bundles ---
+    for bundle in sec["supp_bundles"]:
+        loc_num = _bundle_location_number(bundle["pages"], observations)
+        loc = _build_caqh_location("additional", loc_num, bundle["pages"], by_field, _above_val_pg)
+        if loc:
+            loc["location_number"] = loc_num
+            locations.append(loc)
 
-    # Tax ID filtering
-    if tax_id_query:
-        result["tax_id_query"] = tax_id_query
-        result["tax_id_filter_note"] = (
-            "LA form has separate tax IDs per practice location; filter by queried tax ID"
-        )
+    # Global tax id: prefer the primary location's tax id.
+    if locations:
+        fields["tax_id"] = locations[0].get("tax_id") or fields.get("tax_id")
 
-    return result
+    return {"fields": fields, "locations": locations}
+
+
+def _first_same_line(by_field: Dict[str, List[Observation]], f: str) -> Optional[str]:
+    for o in by_field.get(f, []):
+        if o.method in ("same_line", "widget_hint"):
+            return o.value
+    return None
+
+
+def _bundle_location_number(pages: set, observations: List[Observation]) -> Optional[int]:
+    for obs in sorted(observations, key=lambda o: (o.page, o.y0, o.x0)):
+        if obs.field == "location_number" and obs.page in pages and obs.value:
+            m = re.search(r"(\d+)", obs.value)
+            if m:
+                return int(m.group(1))
+    return None
+
+
+def _build_caqh_location(role: str, number: Optional[int], pages: set,
+                         by_field: Dict[str, List[Observation]],
+                         _above_val_pg) -> Optional[Dict[str, Any]]:
+    loc: Dict[str, Any] = {"role": role, "location_number": number, "pages": sorted(pages)}
+    mapping = {
+        "practice_name": "practice_name",
+        "street": "street", "suite": "suite", "city": "city", "state": "state",
+        "zip": "zip", "phone": "phone", "fax": "fax", "email": "email",
+        "hours": "hours", "group_npi": "group_npi",
+        "office_manager": "office_manager", "billing_contact": "billing_contact",
+    }
+    has_data = False
+    for field, out_key in mapping.items():
+        v = _above_val_pg(field, pages)
+        if v:
+            loc[out_key] = v
+            has_data = True
+    # Tax id: primary/individual/group tax id labels in this bundle.
+    for tf in ("primary_tax_id", "tax_id", "individual_tax_id", "group_tax_id"):
+        v = _above_val_pg(tf, pages)
+        if v:
+            loc["tax_id"] = v
+            has_data = True
+            break
+    if not has_data:
+        return None
+    loc["group_npis"] = [loc["group_npi"]] if loc.get("group_npi") else []
+    loc["confidence"] = 0.9
+    loc["low_confidence"] = False
+    return loc
 
 
 # ---------------------------------------------------------------------------
-# Texas Standardized Credentialing Application profile
+# Reference documents (metadata only)
 # ---------------------------------------------------------------------------
 
-def _extract_texas_fields(
-    doc: Document,
-    tax_id_query: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Extract fields from TX Standardized Credentialing Application (20 pages)."""
-    observations = extract_observations(doc)
-    by_field: Dict[str, List[Observation]] = defaultdict(list)
-    for obs in observations:
-        by_field[obs.field].append(obs)
-
-    def _first_obs(f: str, methods: list[str] | None = None) -> Optional[str]:
-        L = by_field.get(f, [])
-        if methods:
-            for o in L:
-                if o.method in methods:
-                    return o.value
-        return L[0].value if L else None
-
-    result: Dict[str, Any] = {
-        "form_type": "texas_standard",
+def _extract_reference(doc: Document, form_key: str, entry: Dict[str, Any]) -> Dict[str, Any]:
+    preview = re.sub(r"\s+", " ", doc.text)[:400].strip()
+    return {
+        "fields": {},
+        "locations": [],
+        "reference": {
+            "title": entry.get("label", form_key),
+            "page_count": len(doc.pages),
+            "text_preview": preview,
+        },
     }
 
-    # Section I: Individual (p1)
-    result["individual_npi"] = _first_obs("individual_npi", ["same_line", "widget_hint"])
-
-    # Primary practice location (p6-7)
-    result["primary_practice_name"] = _first_obs("group_name_tax", ["same_line", "widget_hint"]) or _first_obs("practice_name", ["same_line", "widget_hint"])
-    result["primary_street"] = _first_obs("street", ["same_line", "widget_hint"])
-    result["primary_city"] = _first_obs("city", ["same_line", "widget_hint"])
-    result["primary_state"] = _first_obs("state", ["same_line", "widget_hint"])
-    result["primary_country"] = _first_obs("country", ["same_line", "widget_hint"])
-    result["primary_zip"] = _first_obs("zip", ["same_line", "widget_hint"])
-    result["primary_phone"] = _first_obs("phone", ["same_line", "widget_hint"])
-    result["primary_fax"] = _first_obs("fax", ["same_line", "widget_hint"])
-    result["primary_email"] = _above_val("email")  # reuse helper from CAQH section... wait
-    
-    # Actually, let me just use _first_obs for consistency
-    result["primary_email"] = _first_obs("email", ["same_line", "widget_hint"])
-    result["primary_back_office_phone"] = _first_obs("back_office_phone", ["same_line", "widget_hint"])
-    result["primary_site_specific_medicaid"] = _first_obs("site_specific_medicaid", ["same_line", "widget_hint"])
-    result["primary_tax_id_number"] = _first_obs("tax_id", ["same_line", "widget_hint"])
-    result["primary_group_number"] = _first_obs("group_number", ["same_line", "widget_hint"])
-    result["primary_group_name_corresponding"] = _first_obs("group_name_tax", ["same_line", "widget_hint"])
-    result["primary_check_payable_to"] = _first_obs("check_payable_to", ["same_line", "widget_hint"])
-    result["primary_department_name"] = _first_obs("department_name", ["same_line", "widget_hint"])
-
-    # Hours table (Mon-Sun)
-    result["primary_office_hours"] = _first_obs("hours", ["same_line", "widget_hint"])
-
-    # Additional locations (Attachment F, p18-19)
-    additional_locations: List[Dict[str, Any]] = []
-    att_hits = [o for o in observations if o.page in {18, 19}]
-    loc_numbers = set()
-    for o in att_hits:
-        if o.field == "location_number" and o.method == "same_line":
-            try:
-                n = int(o.value.strip().replace("#", "").replace("*", ""))
-                if n > 0:
-                    loc_numbers.add(n)
-            except Exception:
-                pass
-
-    for n in sorted(loc_numbers):
-        additional_locations.append({
-            "location_number": n,
-            "street": _first_obs("street", ["same_line", "widget_hint"]),
-            "city": _first_obs("city", ["same_line", "widget_hint"]),
-            "state": _first_obs("state", ["same_line", "widget_hint"]),
-            "zip": _first_obs("zip", ["same_line", "widget_hint"]),
-            "country": _first_obs("country", ["same_line", "widget_hint"]),
-            "phone": _first_obs("phone", ["same_line", "widget_hint"]),
-            "fax": _first_obs("fax", ["same_line", "widget_hint"]),
-            "email": _first_obs("email", ["same_line", "widget_hint"]),
-            "tax_id": _first_obs("tax_id", ["same_line", "widget_hint"]),
-            "group_number": _first_obs("group_number", ["same_line", "widget_hint"]),
-            "group_name_corresponding": _first_obs("group_name_tax", ["same_line", "widget_hint"]),
-        })
-
-    result["additional_locations"] = additional_locations
-
-    # Credentialing contact
-    result["credentialing_contact"] = _first_obs("billing_contact", ["same_line", "widget_hint"])
-
-    # Billing company
-    result["billing_company"] = _first_obs("billing_company", ["same_line", "widget_hint"])
-
-    # Tax ID filtering
-    if tax_id_query:
-        result["tax_id_query"] = tax_id_query
-        result["tax_id_filter_note"] = (
-            "TX form: filter by queried Tax ID number; group number/name must correspond"
-        )
-
-    return result
-
 
 # ---------------------------------------------------------------------------
-# Generic profile (label/proximity fallback)
+# Main entry points
 # ---------------------------------------------------------------------------
 
-def _extract_generic_fields(
-    doc: Document,
-    tax_id_query: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Fallback generic extraction using label/proximity across all pages."""
-    observations = extract_observations(doc)
-    by_field: Dict[str, List[Observation]] = defaultdict(list)
-    for obs in observations:
-        by_field[obs.field].append(obs)
+def extract_form(doc: Document, form_type: Optional[str] = None) -> Dict[str, Any]:
+    """Detect (or accept) the form type and extract a structured payload.
 
-    def _first_obs(f: str, methods: list[str] | None = None) -> Optional[str]:
-        L = by_field.get(f, [])
-        if methods:
-            for o in L:
-                if o.method in methods:
-                    return o.value
-        return L[0].value if L else None
+    Returns ``{form_type, label, kind, family, detection, fields, locations,
+    observations, notes}``.  Reference documents return an empty ``fields`` /
+    ``locations`` plus a ``reference`` metadata block.
+    """
+    if form_type is None:
+        detection = detect_form_type(doc)
+        form_type = detection["form_type"]
+    else:
+        detection = {
+            "form_type": form_type,
+            "confidence": 1.0,
+            "input_mode": "manual",
+            "detection_details": {"manual_override": True},
+        }
+
+    entry = get_form_entry(form_type)
+    form_type = entry["key"]
+    trust_hints = entry.get("trust_hints", "all")
+    observations = extract_observations(doc, trust_hints=trust_hints)
+
+    # On AcroForm PDFs the native text layer is printed form chrome (labels,
+    # column captions, instructions); entered values arrive as widget tokens or
+    # OCR.  Dropping text-source observations stops blank / partly-filled forms
+    # from reading that chrome back as data.  Pure scans and widget-less paper
+    # forms are unaffected (they have no native-text observations to drop).
+    is_acroform = bool(doc.metadata and doc.metadata.get("checkboxes"))
+    if is_acroform:
+        observations = [o for o in observations if o.source != "text"]
 
     result: Dict[str, Any] = {
-        "form_type": "generic",
+        "form_type": form_type,
+        "label": entry.get("label", form_type),
+        "kind": entry.get("kind", "provider"),
+        "family": entry.get("family", "generic"),
+        "detection": detection,
+        "notes": [],
     }
 
-    for field in [
-        "first_name", "last_name", "middle_name",
-        "individual_npi", "group_npi", "tax_id", "primary_tax_id",
-        "ssa_number", "ssn",
-        "practice_name", "group_corporate_name",
-        "street", "suite", "city", "state", "zip",
-        "phone", "fax", "email",
-        "hours", "primary_specialty", "taxonomy",
-    ]:
-        val = _first_obs(field, ["same_line", "widget_hint", "above"])
-        if val:
-            result[field] = val
+    if entry.get("kind") == "reference":
+        result.update(_extract_reference(doc, form_type, entry))
+        result["observations"] = []
+        return result
 
-    # Tax ID filtering
-    if tax_id_query:
-        result["tax_id_query"] = tax_id_query
-        qt = _first_obs("tax_id", ["same_line", "widget_hint"]) or _first_obs("primary_tax_id", ["same_line", "widget_hint"])
-        result["tax_id_matched"] = qt == tax_id_query if qt else False
+    extractor = entry.get("extractor", "universal")
+    if extractor == "nh":
+        payload = _extract_nh(doc, observations, form_type, entry)
+    elif extractor == "caqh":
+        payload = _extract_caqh(doc, observations, form_type, entry)
+    else:
+        payload = _extract_universal(doc, observations, form_type, entry)
 
+    result.update(payload)
+    result["observations"] = observations
     return result
 
-
-# ---------------------------------------------------------------------------
-# Main profile entry point
-# ---------------------------------------------------------------------------
 
 def extract_provider_data(
     doc: Document,
     form_type: Optional[str] = None,
     tax_id_query: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Extract provider data from a Document using the appropriate profile.
+    """Compatibility wrapper: flat provider fields + detection + locations.
 
-    Args:
-        doc: The document to extract from.
-        form_type: Optional form type. If None, auto-detect.
-        tax_id_query: Optional Tax ID to filter results by.
-
-    Returns:
-        A dict with provider data, tax ID filtering, and form-type metadata.
+    Tax-ID filtering is handled by :func:`extractor.resolver.resolve_provider`;
+    this function returns the unfiltered extraction.
     """
-    # Handle auto-detection
-    if form_type is None:
-        detection_result = detect_form_type(doc)
-        form_type = detection_result["form_type"]
-        # Store detection info for output
-        detection_info = detection_result
-    else:
-        # Manual form type specified
-        detection_info = {
-            "form_type": form_type,
-            "confidence": 1.0,
-            "input_mode": "manual",
-            "detection_details": {"manual_override": True}
-        }
-
-    form_type = form_type or "generic"
-
-    extractors = {
-        "nh_caqh_data_form": lambda: _extract_nh_fields(doc, tax_id_query),
-        "caqh_application": lambda: _extract_caqh_application_fields(doc, tax_id_query),
-        "illinois_standard": lambda: _extract_illinois_fields(doc, tax_id_query),
-        "louisiana_standardized": lambda: _extract_louisiana_fields(doc, tax_id_query),
-        "texas_standard": lambda: _extract_texas_fields(doc, tax_id_query),
-        "generic": lambda: _extract_generic_fields(doc, tax_id_query),
-    }
-
-    extractor = extractors.get(form_type, extractors["generic"])
-    result = extractor()
-
-    if "form_type" not in result:
-        result["form_type"] = form_type
-
-    # Add detection info
-    result["detection"] = detection_info
-
-    # Post-process: Tax ID filtering logic
-    if tax_id_query and result.get("form_type") not in ("generic",):
-        # Try to find tax_id from the result dict (different profiles use different keys)
-        qt = result.get("tax_id") or result.get("tax_id_number") or result.get("taxId") or ""
-        if qt and qt != tax_id_query:
-            if result.get("form_type") in ("nh_caqh_data_form", "caqh_application"):
-                result = {
-                    "form_type": result["form_type"],
-                    "tax_id_query": tax_id_query,
-                    "tax_id_matched": False,
-                    "note": "Tax ID queried does not match form's Tax ID. No provider data extracted.",
-                    "detection": detection_info,
-                }
-            elif result.get("form_type") in ("illinois_standard", "louisiana_standardized", "texas_standard"):
-                result.setdefault("low_confidence_notes", []).append(
-                    f"Tax ID {tax_id_query} queried but form contains other tax IDs; results are partial."
-                )
-
+    extraction = extract_form(doc, form_type=form_type)
+    result: Dict[str, Any] = dict(extraction.get("fields") or {})
+    result["form_type"] = extraction["form_type"]
+    result["kind"] = extraction.get("kind", "provider")
+    result["detection"] = extraction.get("detection", {})
+    result["locations"] = extraction.get("locations", [])
+    if extraction.get("reference"):
+        result["reference"] = extraction["reference"]
     return result

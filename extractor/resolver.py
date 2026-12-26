@@ -1,171 +1,132 @@
-"""Tax ID filtering and location/resolution logic for provider data profiles.
+"""Tax ID filtering and location resolution for provider data.
 
-Given extracted observations and a queried Tax ID, this module:
-  1. Groups locations/roles under each Tax ID found in the document.
-  2. Filters strictly by the queried Tax ID (output availableTaxIds,
-     queryMatched, no other-tax locations).
-  3. Deduplicates and selects the best observations per field.
-  4. Computes confidence, source pages, evidence, and low-confidence notes.
-  5. Produces a provider summary with names, NPIs, IDs, specialties, board.
+The resolver consumes a *precomputed* extraction (from
+:func:`extractor.profiles.extract_form`) so the document is never extracted
+twice.  It:
+
+  1. Normalises every observed / queried Tax ID to ``XX-XXXXXXX``.
+  2. Assigns each location exactly one Tax ID — its own if the form provides
+     one, otherwise the single global provider Tax ID when there is only one.
+     Locations are never duplicated under every Tax ID.
+  3. Filters strictly by the queried Tax ID (``available_tax_ids``,
+     ``query_matched``); a mismatch blanks the provider and returns no
+     locations (``status="no_match"``).
+  4. Builds a provider summary from the extraction fields.
 """
 
 from __future__ import annotations
 
-from collections import defaultdict
-from typing import Any, Dict, List, Optional, Set
+from collections import OrderedDict
+from typing import Any, Dict, List, Optional
 
-from .models import Document, PageData, Line, Token
-from .fields import Observation, extract_observations
-from .profiles import detect_form_type
-
-
-# ---------------------------------------------------------------------------
-# Tax ID extraction from observations and checkboxes
-# ---------------------------------------------------------------------------
-
-def _extract_tax_ids_from_observations(observations: list[Observation]) -> dict[str, str]:
-    """Extract all observed Tax ID values keyed by their label field."""
-    tax_ids: dict[str, str] = {}
-    for obs in observations:
-        field = obs.field
-        mapping = {
-            "tax_id": "tax_id",
-            "primary_tax_id": "tax_id",
-            "individual_tax_id": "individual_tax_id",
-            "group_tax_id": "group_tax_id",
-        }
-        canonical = mapping.get(field)
-        if canonical and obs.value:
-            if canonical not in tax_ids:
-                tax_ids[canonical] = obs.value
-    return tax_ids
-
-
-def _extract_tax_ids_from_checkboxes(doc) -> dict[str, str]:
-    """Extract Tax ID from checkbox metadata (CAQH forms use checkboxes for tax ID selection)."""
-    tax_ids: dict[str, str] = {}
-    checkboxes = doc.metadata.get("checkboxes", []) if doc.metadata else []
-    for cb in checkboxes:
-        name = cb.get("name", "").lower()
-        if cb.get("checked") and any(kw in name for kw in ["primary tax", "individual tax", "group tax", "tax id"]):
-            # The checkbox name indicates which tax ID type is selected
-            # The actual tax ID number might be in a nearby text field
-            # For now, we'll mark that a tax ID selection was made
-            # The actual value extraction would need to look at nearby fields
-            if "primary" in name:
-                tax_ids["primary_tax_id_selected"] = True
-            elif "individual" in name:
-                tax_ids["individual_tax_id_selected"] = True
-            elif "group" in name:
-                tax_ids["group_tax_id_selected"] = True
-    return tax_ids
+from .models import Document
+from .fields import Observation
+from .normalize import normalize_tax_id
+from .profiles import extract_form
 
 
 # ---------------------------------------------------------------------------
-# Location record
+# Tax ID collection
 # ---------------------------------------------------------------------------
 
-class LocationRecord:
-    """Represents a single practice location tied to a Tax ID."""
+_GLOBAL_TAX_FIELDS = ("tax_id", "primary_tax_id", "individual_tax_id", "group_tax_id")
 
-    def __init__(
-        self,
-        location_id: str,
-        role: str,
-        street: str = "",
-        suite: str = "",
-        city: str = "",
-        state: str = "",
-        zip_code: str = "",
-        county: str = "",
-        phone: str = "",
-        fax: str = "",
-        email: str = "",
-        hours: str = "",
-        group_npis: list[str] | None = None,
-        individual_npi: str = "",
-        tax_id: str = "",
-        tax_id_role: str = "",
-        pages: list[int] | None = None,
-        evidence: list[tuple[str, float]] | None = None,
-        confidence: float = 1.0,
-        low_confidence: bool = False,
-        notes: list[str] | None = None,
-    ):
-        self.location_id = location_id
-        self.role = role
-        self.street = street
-        self.suite = suite
-        self.city = city
-        self.state = state
-        self.zip_code = zip_code
-        self.county = county
-        self.phone = phone
-        self.fax = fax
-        self.email = email
-        self.hours = hours
-        self.group_npis = group_npis or []
-        self.individual_npi = individual_npi
-        self.tax_id = tax_id
-        self.tax_id_role = tax_id_role
-        self.pages = pages or []
-        self.evidence = evidence or []  # list of (field, confidence)
-        self.confidence = confidence
-        self.low_confidence = low_confidence
-        self.notes = notes or []
 
-    def to_dict(self) -> dict:
-        return {
-            "id": self.location_id,
-            "role": self.role,
-            "street": self.street,
-            "suite": self.suite,
-            "city": self.city,
-            "state": self.state,
-            "zip": self.zip_code,
-            "county": self.county,
-            "phone": self.phone,
-            "fax": self.fax,
-            "email": self.email,
-            "hours": self.hours,
-            "group_npis": self.group_npis,
-            "individual_npi": self.individual_npi,
-            "tax_id": self.tax_id,
-            "tax_id_role": self.tax_id_role,
-            "pages": self.pages,
-            "evidence": [{"field": e, "confidence": c} for e, c in self.evidence],
-            "confidence": round(self.confidence, 3),
-            "low_confidence": self.low_confidence,
-            "notes": self.notes,
-        }
+def _collect_tax_ids(fields: Dict[str, Any], locations: List[Dict[str, Any]]) -> "OrderedDict[str, None]":
+    """Ordered, de-duplicated, normalised Tax IDs found in the document."""
+    found: "OrderedDict[str, None]" = OrderedDict()
+    for f in _GLOBAL_TAX_FIELDS:
+        v = normalize_tax_id(fields.get(f, ""))
+        if v:
+            found[v] = None
+    for loc in locations:
+        v = normalize_tax_id(loc.get("tax_id", ""))
+        if v:
+            found[v] = None
+    return found
+
+
+def _global_tax_id(fields: Dict[str, Any]) -> str:
+    """The provider-level Tax ID (if any), normalised."""
+    for f in _GLOBAL_TAX_FIELDS:
+        v = normalize_tax_id(fields.get(f, ""))
+        if v:
+            return v
+    return ""
 
 
 # ---------------------------------------------------------------------------
-# Role inference from observations
+# Location normalisation
 # ---------------------------------------------------------------------------
 
-def _infer_role(field: str, value: str, observations: list[Observation]) -> str:
-    """ infer the role of a field value (primary, secondary, covering, etc.). """
-    # Look at label context for role cues
-    for obs in observations:
-        if obs.page != 0 and obs.label_text:
-            lbl = obs.label_text.lower()
-            if "primary" in lbl and "practice" in lbl:
-                return "primary"
-            if "secondary" in lbl:
-                return "secondary"
-            if "covering" in lbl:
-                return "covering"
-            if "additional" in lbl:
-                return "additional"
-    # Default based on field name
-    if "primary" in field.lower():
-        return "primary"
-    if "secondary" in field.lower():
-        return "secondary"
-    if "covering" in field.lower():
-        return "covering"
-    return "additional"
+_LOCATION_KEYS = [
+    "street", "suite", "city", "state", "zip", "county", "phone", "fax",
+    "email", "hours", "group_npi", "practice_name", "office_manager",
+    "billing_contact",
+]
+
+
+def _normalise_location(loc: Dict[str, Any], index: int) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "id": f"loc_{index}_{loc.get('role', 'additional')}",
+        "role": loc.get("role", "additional"),
+    }
+    if loc.get("location_number") is not None:
+        out["location_number"] = loc["location_number"]
+    for k in _LOCATION_KEYS:
+        out[k] = loc.get(k, "") or ""
+    out["zip"] = loc.get("zip") or loc.get("zip_code") or ""
+    out["group_npi"] = loc.get("group_npi", "") or ""
+    group_npis = loc.get("group_npis") or ([loc["group_npi"]] if loc.get("group_npi") else [])
+    out["group_npis"] = [g for g in group_npis if g]
+    out["individual_npi"] = loc.get("individual_npi", "") or ""
+    out["tax_id"] = normalize_tax_id(loc.get("tax_id", ""))
+    out["pages"] = loc.get("pages", []) or []
+    out["confidence"] = loc.get("confidence", 0.8)
+    out["low_confidence"] = bool(loc.get("low_confidence", False))
+    out["notes"] = loc.get("notes", []) or []
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Provider summary
+# ---------------------------------------------------------------------------
+
+def _build_provider_summary(fields: Dict[str, Any]) -> Dict[str, Any]:
+    first = fields.get("first_name", "") or ""
+    last = fields.get("last_name", "") or ""
+    name = fields.get("provider_name") or fields.get("full_name") or " ".join(p for p in (first, last) if p)
+    specialties: List[str] = []
+    for sf in ("primary_specialty", "secondary_specialty", "specialty", "taxonomy"):
+        v = fields.get(sf)
+        if v and v not in specialties:
+            specialties.append(v)
+    return {
+        "name": name,
+        "npi": fields.get("individual_npi") or fields.get("group_npi") or "",
+        "caqh_id": fields.get("caqh_id", "") or "",
+        "ssn": fields.get("ssn", "") or "",
+        "individual_npi": fields.get("individual_npi", "") or "",
+        "group_npi": fields.get("group_npi", "") or "",
+        "specialties": specialties,
+        "board": {
+            "name": fields.get("board_name") or None,
+            "expiration": fields.get("board_expiration_date") or None,
+        },
+    }
+
+
+def _empty_provider() -> Dict[str, Any]:
+    return {
+        "name": "",
+        "npi": "",
+        "caqh_id": "",
+        "ssn": "",
+        "individual_npi": "",
+        "group_npi": "",
+        "specialties": [],
+        "board": {"name": None, "expiration": None},
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -175,315 +136,122 @@ def _infer_role(field: str, value: str, observations: list[Observation]) -> str:
 def resolve_provider(
     doc: Document,
     tax_id_query: Optional[str] = None,
-) -> dict[str, Any]:
-    """Resolve provider data from a Document, filtering by Tax ID if requested.
+    form_type: Optional[str] = None,
+    extraction: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Resolve provider data, grouping/filtering locations by Tax ID.
 
     Args:
-        doc: The document to resolve.
-        tax_id_query: Optional Tax ID to filter by. If provided, only locations/
-            roles belonging to this Tax ID are included.
+        doc: The document (used only when ``extraction`` is not supplied).
+        tax_id_query: Optional Tax ID to filter by.
+        form_type: Optional form type (used only when ``extraction`` is absent).
+        extraction: Precomputed :func:`extract_form` payload.  When omitted it
+            is computed here (one extraction per document).
 
-    Returns:
-        A dict with the following structure:
-        {
-            "status": "success" | "no_match",
-            "form_type": str,
-            "provider": {
-                "name": str,
-                "npi": str,
-                "caqh_id": str,
-                "ssn": str,
-                "individual_npi": str,
-                "group_npi": str,
-                "specialties": [str],
-                "board": {
-                    "name": str | None,
-                    "expiration": str | None,
-                },
-            },
-            "tax_id_query": str | None,
-            "tax_ids_found": list[str],  # all tax IDs observed in doc
-            "query_matched": bool,  # does tax_id_query match any observed tax ID?
-            "available_tax_ids": list[str],  # tax IDs after filtering
-            "locations": [  # all locations grouped by tax ID
-                {
-                    "id": str,
-                    "role": str,
-                    "street": str,
-                    "suite": str,
-                    "city": str,
-                    "state": str,
-                    "zip": str,
-                    "county": str,
-                    "phone": str,
-                    "fax": str,
-                    "email": str,
-                    "hours": str,
-                    "group_npis": [str],
-                    "individual_npi": str,
-                    "tax_id": str,
-                    "tax_id_role": str,
-                    "pages": [int],
-                    "evidence": [{"field": str, "confidence": float}],
-                    "confidence": float,
-                    "low_confidence": bool,
-                    "notes": [str],
-                }
-            ],
-            "low_confidence_notes": [str],
-            "notes": [str],
-        }
+    Returns a dict with ``status``, ``form_type``, ``kind``, ``fields``,
+    ``provider``, ``locations``, ``tax_id_query``, ``tax_ids_found``,
+    ``query_matched``, ``available_tax_ids``, ``low_confidence_notes`` and
+    ``notes``.
     """
-    # Extract all observations
-    observations = extract_observations(doc)
-    form_type = detect_form_type(doc) if tax_id_query is None else None
+    if extraction is None:
+        extraction = extract_form(doc, form_type=form_type)
 
-    # Group observations by field
-    by_field: dict[str, list[Observation]] = defaultdict(list)
-    for obs in observations:
-        by_field[obs.field].append(obs)
+    kind = extraction.get("kind", "provider")
+    form_type_out = extraction.get("form_type", form_type or "generic")
 
-    # Extract tax IDs observed in the document (from observations)
-    observed_tax_ids = _extract_tax_ids_from_observations(observations)
-    # Also extract from checkboxes (e.g., CAQH forms)
-    checkbox_tax_info = _extract_tax_ids_from_checkboxes(doc)
-    
-    tax_ids_found = list(set(observed_tax_ids.values()))
-    query_matched = tax_id_query in tax_ids_found if tax_id_query else False
+    # Reference documents carry no provider data.
+    if kind == "reference":
+        return {
+            "status": "reference",
+            "form_type": form_type_out,
+            "kind": "reference",
+            "fields": {},
+            "provider": _empty_provider(),
+            "locations": [],
+            "tax_id_query": tax_id_query,
+            "tax_ids_found": [],
+            "query_matched": False,
+            "available_tax_ids": [],
+            "low_confidence_notes": [],
+            "notes": extraction.get("notes", []) or ["Reference document — no provider data extracted."],
+            "reference": extraction.get("reference", {}),
+        }
 
-    # Build location records grouped by tax ID
-    # Each location gets a tax_id_role (primary, secondary, covering, additional)
-    locations_by_tax_id: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    raw_fields: Dict[str, Any] = dict(extraction.get("fields") or {})
+    raw_locations: List[Dict[str, Any]] = extraction.get("locations") or []
 
-    # Collect all location-relevant observations
-    # We'll build location records from the observed fields
+    tax_ids_found = list(_collect_tax_ids(raw_fields, raw_locations).keys())
+    norm_query = normalize_tax_id(tax_id_query) if tax_id_query else ""
+    query_matched = bool(norm_query) and norm_query in tax_ids_found
 
-    # --- Segment observations by location anchors (Primary/Secondary/Covering) ---
-    import re as _re
-    def _anchor_key(obs):
-        lbl = (obs.label_text or "").lower()
-        m = _re.search(r"covering\s+location\s*#?\s*(\d+)", lbl)
-        if m:
-            return f"covering_{m.group(1)}"
-        if "secondary" in lbl:
-            return "secondary"
-        if "primary" in lbl:
-            return "primary"
-        return None
+    # --- Tax ID query mismatch -> no_match, blank provider, no locations ---
+    if tax_id_query and not query_matched:
+        return {
+            "status": "no_match",
+            "form_type": form_type_out,
+            "kind": kind,
+            "fields": {},
+            "provider": _empty_provider(),
+            "locations": [],
+            "tax_id_query": tax_id_query,
+            "tax_ids_found": tax_ids_found,
+            "query_matched": False,
+            "available_tax_ids": [],
+            "low_confidence_notes": [],
+            "notes": [f"Tax ID {tax_id_query} not found in document."],
+        }
 
-    _method_rank = {"same_line": 0, "widget_hint": 0, "above": 1, "below": 2}
-    _loc_fields = ["street", "suite", "city", "state", "zip", "county",
-                   "phone", "fax", "email", "hours", "group_npi"]
-    # segments: key -> field -> list[Observation]
-    _segments: dict[str, dict[str, list[Observation]]] = {}
-    _current = None
-    for obs in sorted(observations, key=lambda o: (o.page, o.y0, o.x0)):
-        if obs.method not in ("same_line", "widget_hint"):
-            continue
-        ak = _anchor_key(obs)
-        if ak:
-            _current = ak
-            _segments.setdefault(_current, {})
-        if obs.field in _loc_fields and _current and obs.value:
-            _segments.setdefault(_current, {}).setdefault(obs.field, []).append(obs)
-    if not _segments:
-        _segments = {"primary": {}}
-        for f in _loc_fields:
-            if by_field.get(f):
-                _segments["primary"][f] = list(by_field[f])
+    # --- Assign a single global Tax ID to locations that have none ---
+    global_tax = _global_tax_id(raw_fields)
+    assign_tax = ""
+    if len(tax_ids_found) == 1:
+        assign_tax = tax_ids_found[0]
+    elif global_tax:
+        assign_tax = global_tax
 
-    def _best(cands):
-        if not cands:
-            return None, 0.0
-        best = min(cands, key=lambda o: (_method_rank.get(o.method, 3), -o.confidence))
-        return best.value, best.confidence
+    locations: List[Dict[str, Any]] = []
+    for i, loc in enumerate(raw_locations):
+        nl = _normalise_location(loc, i)
+        if not nl["tax_id"] and assign_tax:
+            nl["tax_id"] = assign_tax
+        locations.append(nl)
 
-    _global_ind_npi = ""
-    for o in by_field.get("individual_npi", []):
-        if o.method in ("same_line", "widget_hint"):
-            _global_ind_npi = o.value
-            break
-    if not _global_ind_npi and by_field.get("individual_npi"):
-        _global_ind_npi = by_field["individual_npi"][0].value
-
-    _seg_order = {"primary": 0, "secondary": 1}
-    for tax_id_value in tax_ids_found:
-        for seg_key in sorted(_segments.keys(), key=lambda k: (_seg_order.get(k, 50), k)):
-            seg = _segments[seg_key]
-            vals: dict[str, str] = {}
-            confs: list[float] = []
-            seg_pages: set[int] = set()
-            for f in _loc_fields:
-                v, c = _best(seg.get(f, []))
-                if v:
-                    vals[f] = v
-                    confs.append(c)
-                    seg_pages.update(o.page for o in seg.get(f, []) if o.value == v)
-            if not vals:
-                continue
-            role = "covering" if seg_key.startswith("covering") else seg_key
-            loc_id = f"loc_{tax_id_value}_{seg_key}_{len(locations_by_tax_id[tax_id_value])}"
-            loc = LocationRecord(
-                location_id=loc_id,
-                role=role,
-                street=vals.get("street", ""),
-                suite=vals.get("suite", ""),
-                city=vals.get("city", ""),
-                state=vals.get("state", ""),
-                zip_code=vals.get("zip", ""),
-                county=vals.get("county", ""),
-                phone=vals.get("phone", ""),
-                fax=vals.get("fax", ""),
-                email=vals.get("email", ""),
-                hours=vals.get("hours", ""),
-                group_npis=[vals["group_npi"]] if vals.get("group_npi") else [],
-                individual_npi=_global_ind_npi,
-                tax_id=tax_id_value,
-                tax_id_role=role,
-                pages=sorted(seg_pages),
-                evidence=[],
-                confidence=round(sum(confs) / len(confs), 3) if confs else 0.8,
-                low_confidence=False,
-                notes=[],
-            )
-            locations_by_tax_id[tax_id_value].append(loc.to_dict())
-
-    # --- Tax ID filtering ---
-    available_tax_ids: list[str] = []
-    filtered_locations: list[dict[str, Any]] = []
-    note_parts: list[str] = []
-
-    if tax_id_query:
-        if tax_id_query in observed_tax_ids.values():
-            # Matching Tax ID found - include only locations for this Tax ID
-            available_tax_ids = [tax_id_query]
-            query_matched = True
-            for tid, locs in locations_by_tax_id.items():
-                if tid == tax_id_query:
-                    filtered_locations.extend(locs)
-                else:
-                    note_parts.append(f"Locations for tax ID {tid} excluded (queried: {tax_id_query})")
-        else:
-            # No matching Tax ID
-            available_tax_ids = []
-            query_matched = False
-            note_parts.append(f"Tax ID {tax_id_query} not found in document. No locations filtered.")
-            # Optionally return all locations with a note, or return minimal result
-            # Here we return all but marked as no match
-            filtered_locations = locations_by_tax_id.get(tax_id_query, [])
-            if not filtered_locations:
-                # Return minimal result
-                return {
-                    "status": "no_match",
-                    "form_type": form_type or "generic",
-                    "provider": {
-                        "name": "Unknown",
-                        "npi": "",
-                        "caqh_id": "",
-                        "ssn": "",
-                        "individual_npi": "",
-                        "group_npi": "",
-                        "specialties": [],
-                        "board": {"name": None, "expiration": None},
-                    },
-                    "tax_id_query": tax_id_query,
-                    "tax_ids_found": tax_ids_found,
-                    "query_matched": False,
-                    "available_tax_ids": [],
-                    "locations": [],
-                    "low_confidence_notes": note_parts,
-                    "notes": [f"Tax ID {tax_id_query} not found in document."],
-                }
-
+    # --- Filter by queried Tax ID (only when it matched) ---
+    note_parts: List[str] = []
+    if tax_id_query and query_matched:
+        available_tax_ids = [norm_query]
+        kept = [loc for loc in locations if loc["tax_id"] == norm_query]
+        for loc in locations:
+            if loc["tax_id"] != norm_query:
+                note_parts.append(
+                    f"Location {loc.get('street') or loc.get('city') or loc['id']} "
+                    f"excluded (tax ID {loc['tax_id'] or 'unspecified'} ≠ queried {norm_query})"
+                )
+        locations = kept
     else:
-        # No query specified - return all tax IDs and locations
         available_tax_ids = tax_ids_found
-        filtered_locations = []
-        for tid, locs in locations_by_tax_id.items():
-            filtered_locations.extend(locs)
 
-    # Deduplicate locations by id (keep highest confidence)
-    seen_ids: set[str] = set()
-    deduped_locations: list[dict[str, Any]] = []
-    for loc in filtered_locations:
-        lid = loc.get("id", "")
-        if lid not in seen_ids:
-            seen_ids.add(lid)
-            deduped_locations.append(loc)
-        else:
-            # Merge: keep higher confidence
-            existing = next((l for l in deduped_locations if l.get("id") == lid), None)
-            if existing and loc.get("confidence", 0) > existing.get("confidence", 0):
-                # Replace with higher-confidence version
-                idx = next(i for i, l in enumerate(deduped_locations) if l.get("id") == lid)
-                deduped_locations[idx] = loc
+    # --- Provider summary ---
+    provider = _build_provider_summary(raw_fields)
 
-    # Build provider summary
-    # Collect from observations
-    def first_obs(field: str, methods: list[str] | None = None) -> str:
-        L = by_field.get(field, [])
-        if methods:
-            for o in L:
-                if o.method in methods:
-                    return o.value
-        return L[0].value if L else ""
+    # --- Low-confidence notes ---
+    lcn: List[str] = []
+    for obs in (extraction.get("observations") or []):
+        if isinstance(obs, Observation) and obs.low_confidence:
+            lcn.append(f"{obs.field} = {obs.value} (low confidence: {obs.method})")
+    lcn.extend(extraction.get("notes", []) or [])
 
-    name_parts: list[str] = []
-    if "first_name" in by_field:
-        name_parts.append(first_obs("first_name", ["same_line", "widget_hint"]))
-    if "last_name" in by_field:
-        name_parts.append(first_obs("last_name", ["same_line", "widget_hint"]))
-    if "middle_name" in by_field:
-        name_parts.append(first_obs("middle_name", ["same_line", "widget_hint"]))
-
-    provider_name = " ".join(name_parts) if name_parts else "Unknown"
-
-    # Specialties
-    specialties: list[str] = []
-    for sf in ["primary_specialty", "secondary_specialty", "specialty", "taxonomy"]:
-        if sf in by_field:
-            for o in by_field[sf]:
-                if o.value and o.value not in specialties:
-                    specialties.append(o.value)
-
-    # Board info
-    board_name = first_obs("board_name", ["same_line", "widget_hint", "above"])
-    board_expiration = first_obs("board_expiration_date", ["same_line", "widget_hint", "above"])
-
-    # Low confidence notes from observations
-    lcn: list[str] = note_parts if note_parts else []
-    for field in by_field:
-        for obs in by_field[field]:
-            if obs.low_confidence:
-                lcn.append(f"{obs.field} = {obs.value} (low confidence: {obs.method})")
-
-    # Provider dict
-    provider: dict[str, Any] = {
-        "name": provider_name,
-        "npi": first_obs("individual_npi", ["same_line", "widget_hint"]) or first_obs("group_npi", ["same_line", "widget_hint"]),
-        "caqh_id": first_obs("caqh_id", ["same_line", "widget_hint"]),
-        "ssn": first_obs("ssn", ["same_line", "widget_hint"]),
-        "individual_npi": first_obs("individual_npi", ["same_line", "widget_hint"]),
-        "group_npi": first_obs("group_npi", ["same_line", "widget_hint"]),
-        "specialties": specialties,
-        "board": {
-            "name": board_name if board_name else None,
-            "expiration": board_expiration if board_expiration else None,
-        },
-    }
-
-    # Construct final result
-    result: dict[str, Any] = {
-        "status": "success" if query_matched or not tax_id_query else "no_match",
-        "form_type": form_type or "generic",
+    return {
+        "status": "success",
+        "form_type": form_type_out,
+        "kind": kind,
+        "fields": raw_fields,
         "provider": provider,
+        "locations": locations,
         "tax_id_query": tax_id_query,
         "tax_ids_found": tax_ids_found,
         "query_matched": query_matched,
         "available_tax_ids": available_tax_ids,
-        "locations": deduped_locations,
         "low_confidence_notes": lcn,
-        "notes": note_parts if note_parts else [],
+        "notes": note_parts,
     }
-
-    return result

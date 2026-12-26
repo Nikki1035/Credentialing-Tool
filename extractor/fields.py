@@ -100,6 +100,14 @@ _CAPTION_WORDS = {
     "taxonomy", "practitioners", "primary", "secondary", "individual",
     "medicare", "medicaid", "caqh", "location", "site", "hours", "operation",
     "billing", "number:", "last first mi", "last first mi degree",
+    # additional caption vocabulary (2026 form expansion)
+    "sex", "mailing", "preferred", "pager", "answering", "service", "mobile",
+    "cell", "daytime", "alternate", "emergency", "language", "languages",
+    "non", "english", "staff", "coordinator", "correspondence", "website",
+    "ecfmg", "upa", "dea", "maiden", "place", "race", "ethnicity",
+    "voluntary", "citizenship", "years", "associated", "former", "effective",
+    "recertification", "certified", "certification", "board", "covering",
+    "continued", "page", "personal", "professional", "specify", "describe",
 }
 
 _BOILERPLATE = re.compile(
@@ -108,9 +116,18 @@ _BOILERPLATE = re.compile(
     r"check here|check all|use the|refer to|as it appears|"
     r"use both lines|no response|will be considered|"
     r"found on page|code list|do not abbreviate|"
-    r"not apply|leave blank|fill in|mark all|write instructions)\b",
+    r"not apply|leave blank|fill in|mark all|write instructions|"
+    r"if applicable|if different|if you have|if not applicable|"
+    r"name of|type of|number of|date of|give the|list the|"
+    r"see attached|see cv|attach|additional sheets?|photocopy|"
+    r"examples include|i\.e\.|e\.g\.|etc\.|continued|page \d|"
+    r"important|note:|instructions?|mandatory|optional response)\b",
     re.IGNORECASE,
 )
+
+# A time-of-day pattern that distinguishes real office hours from printed day
+# labels ("Monday Tuesday Wednesday ..." has no digits/times).
+_TIME_PATTERN = re.compile(r"\d{1,2}\s*[:.]\s*\d{2}|\d{1,2}\s*(?:am|pm)\b|\b24\s*(?:hour|hr)", re.I)
 
 _STREET_WORDS = re.compile(
     r"\b(?:st|street|ave|avenue|blvd|boulevard|rd|road|dr|drive|ln|lane|way|"
@@ -154,7 +171,34 @@ def _has_boilerplate(text: str) -> bool:
     return bool(_BOILERPLATE.search(text))
 
 
-def _clean_name_value(raw: str, field: str) -> str:
+def _is_chrome_caption(text: str) -> bool:
+    """True when *text* looks like printed form chrome rather than an entered
+    value: an option list ("MD, DO, DC, MSW"), an ALL-CAPS caption phrase that
+    contains caption vocabulary, or a run of printed column headings."""
+    s = (text or "").strip()
+    if not s:
+        return False
+    # Values containing digits are rarely option lists (office hours, addresses,
+    # ID numbers all carry digits) — never chrome-reject those here.
+    has_digit = bool(re.search(r"\d", s))
+    toks = [t for t in re.split(r"[\s,;/]+", s) if t.strip(".,:;")]
+    # Option list: many short tokens that are caption words / all-caps.
+    if len(toks) >= 3 and not has_digit:
+        cap_hits = sum(
+            1 for t in toks
+            if t.strip(".,:;").lower() in _CAPTION_WORDS or t.strip(".,:;").isupper()
+        )
+        if cap_hits >= max(2, math.ceil(len(toks) * 0.6)):
+            return True
+    # ALL-CAPS multi-word phrase carrying caption vocabulary.
+    letters = re.findall(r"[A-Za-z]+", s)
+    if len(letters) >= 2 and s.upper() == s and any(
+            w.lower() in _CAPTION_WORDS for w in letters):
+        return True
+    return False
+
+
+def _clean_name_value(raw: str, field: str, trust: bool = False) -> str:
     s = _strip_edges(clean_value(raw, 120))
     if not s:
         return ""
@@ -162,8 +206,17 @@ def _clean_name_value(raw: str, field: str) -> str:
     s = re.split(r"\s{2,}", s)[0].strip()
     if re.search(r"\d", s) or "@" in s or ":" in s or "?" in s or "!" in s:
         return ""
-    if _has_boilerplate(s) or _looks_like_caption(s):
-        return ""
+    if not trust:
+        if _has_boilerplate(s) or _looks_like_caption(s) or _is_chrome_caption(s):
+            return ""
+        # Reject printed headings / all-caps code fragments misread as names.
+        if _looks_like_name_code(s):
+            return ""
+        if any(w.strip(".,;:").lower() in _HEADING_WORDS for w in s.split()):
+            return ""
+        # Reject instruction fragments containing function words.
+        if any(w.strip(".,;:") in _NAME_STOPWORDS for w in s.split()):
+            return ""
     words = s.split()
     max_words = 1 if field == "middle_name" else 4
     if len(words) > max_words:
@@ -263,13 +316,15 @@ def _clean_street(raw: str) -> str:
     return s.strip(" ,;")
 
 
-def _clean_plain_text(raw: str, *, max_len: int = 140) -> str:
+def _clean_plain_text(raw: str, *, max_len: int = 140, trust: bool = False) -> str:
     s = _strip_edges(clean_value(raw, max_len + 40))
     if not s or len(s) < 2 or len(s) > max_len:
         return ""
     if ":" in s or "?" in s:
         return ""
-    if _has_boilerplate(s) or _looks_like_caption(s):
+    # Widget-sourced values are authoritative entered data; do not caption-
+    # reject them (a practice named "… Primary Clinic" is legitimate).
+    if not trust and (_has_boilerplate(s) or _looks_like_caption(s) or _is_chrome_caption(s)):
         return ""
     if not re.search(r"[A-Za-z]", s):
         return ""
@@ -279,15 +334,53 @@ def _clean_plain_text(raw: str, *, max_len: int = 140) -> str:
     return s
 
 
+# Printed section/heading vocabulary that never forms part of a person name.
+# Used to reject column headings and instruction fragments misread as names.
+_HEADING_WORDS = {
+    "hospital", "affiliations", "affiliation", "director", "blank", "follow",
+    "oregon", "information", "section", "personal", "professional", "education",
+    "training", "experience", "history", "references", "reference", "licensure",
+    "certification", "certifications", "credentials", "practice", "employment",
+    "clinic", "group", "business", "name", "address", "phone", "fax", "email",
+    "specialty", "boards", "board", "license", "licensing", "demographic",
+    "demographics", "identifying", "data", "general", "additional", "other",
+    "recertification", "credentialing", "application", "provider", "practitioner",
+    "physician", "continued", "page", "date", "number", "type", "service",
+}
+
+
+def _looks_like_name_code(s: str) -> bool:
+    """True for all-caps abbreviation runs like "CNP NP" or "MD FACC"."""
+    toks = [t for t in re.split(r"\s+", s.strip()) if t]
+    if len(toks) < 2:
+        return False
+    return all(re.fullmatch(r"[A-Z]{2,6}", t) for t in toks)
+
+
+# Function words that never form part of a person name.  A "name" value that
+# contains one is an instruction fragment misread from a paper form
+# (e.g. "completed fully or clearly").
+_NAME_STOPWORDS = {
+    "or", "and", "the", "of", "to", "in", "for", "is", "are", "was", "were",
+    "been", "being", "would", "should", "must", "than", "then", "when", "where",
+    "which", "whom", "whose", "this", "that", "those", "these", "with", "without",
+    "into", "onto", "upon", "per", "via", "aka", "also", "such", "other",
+}
+
+
 def _clean_hours(raw: str) -> str:
     s = _strip_edges(clean_value(raw, 170))
     if not s or len(s) < 3:
         return ""
-    if _has_boilerplate(s) or _looks_like_caption(s):
+    if _has_boilerplate(s) or _looks_like_caption(s) or _is_chrome_caption(s):
         return ""
     if not _DAYS_OR_TIME.search(s):
         return ""
     if not re.search(r"[A-Za-z]", s):
+        return ""
+    # Real office hours contain a time ("8:00 AM", "9-5") or "24 hour"; a bare
+    # run of printed day names ("Monday Tuesday Wednesday ...") does not.
+    if not _TIME_PATTERN.search(s) and not re.search(r"\d", s):
         return ""
     return s
 
@@ -308,6 +401,15 @@ def _clean_specialty(raw: str) -> str:
     if re.search(r"\b(?:accepting|existing|patients?|gender|limitations?|panel|open|closed|"
                  r"hours|phone|fax|email|address|city|state|zip|county|yes|no|"
                  r"male|female|only|physician\s*only)\b", s, re.I):
+        return ""
+    # Reject section/boilerplate fragments that leak in from above-caption rows.
+    if ":" in s or "?" in s:
+        return ""
+    if re.search(r"\b(?:section|continued|page|personal|information|location|boards?|"
+                 r"certified|certification|expiration|date|number|subspecialty|"
+                 r"specify|describe|check|listed)\b", s, re.I):
+        return ""
+    if s.lower() in {"section", "continued", "section k", "section h", "section i"}:
         return ""
     if _looks_like_caption(s):
         return ""
@@ -351,8 +453,14 @@ def _clean_number(raw: str) -> str:
     return m.group(1) if m else ""
 
 
-def normalize_field_value(field: str, raw: object, label_text: str = "") -> str:
-    """Validate and normalise one field value.  Returns "" if implausible."""
+def normalize_field_value(field: str, raw: object, label_text: str = "",
+                          trust: bool = False) -> str:
+    """Validate and normalise one field value.  Returns "" if implausible.
+
+    ``trust=True`` is used for authoritative widget-hint values: caption and
+    boilerplate rejection is skipped (an entered practice named "… Primary
+    Clinic" must not be discarded as a caption).
+    """
     if raw is None:
         return ""
     text = clean_value(raw, 320)
@@ -367,8 +475,8 @@ def normalize_field_value(field: str, raw: object, label_text: str = "") -> str:
                  "other_last_name", "other_middle_name", "office_manager",
                  "billing_contact", "provider_name"}:
         if field in {"office_manager", "billing_contact", "provider_name"}:
-            return _clean_contact_name(text)
-        return _clean_name_value(text, field)
+            return _clean_contact_name(text, trust=trust)
+        return _clean_name_value(text, field, trust=trust)
 
     if field in {"individual_npi", "group_npi"}:
         npis = extract_all_npis(text)
@@ -411,6 +519,9 @@ def normalize_field_value(field: str, raw: object, label_text: str = "") -> str:
 
     if field == "degree":
         return _clean_degree(text)
+
+    if field == "gender":
+        return _clean_gender(text)
 
     if field == "suffix":
         return _clean_suffix(text)
@@ -472,7 +583,7 @@ def normalize_field_value(field: str, raw: object, label_text: str = "") -> str:
                  "board_name", "billing_company", "department_name",
                  "check_payable_to", "building_name", "arrangement_name",
                  "arrangement_type"}:
-        s = _clean_plain_text(text, max_len=140)
+        s = _clean_plain_text(text, max_len=140, trust=trust)
         if not s:
             return ""
         low = s.lower()
@@ -495,6 +606,26 @@ def normalize_field_value(field: str, raw: object, label_text: str = "") -> str:
 
     # Generic fallback for additional labels.
     return _clean_plain_text(text, max_len=160)
+
+
+def _clean_gender(raw: str) -> str:
+    """Accept only unambiguous Male/Female values from a Gender/Sex label."""
+    s = _strip_edges(clean_value(raw, 60))
+    if not s:
+        return ""
+    low = s.lower()
+    female = bool(re.search(r"\bfemale\b|\bf\b(?![a-z])", low))
+    male = bool(re.search(r"\bmale\b|\bm\b(?![a-z])", low))
+    if female and not male:
+        return "Female"
+    if male and not female:
+        return "Male"
+    if female and male:
+        # Both options printed on the same row — ambiguous, skip.
+        return ""
+    if re.search(r"\bnon[\s\-]?binary\b|\bother\b", low):
+        return "Other"
+    return ""
 
 
 def _clean_degree(raw: str) -> str:
@@ -563,23 +694,25 @@ def _clean_street_number(raw: str) -> str:
     return m.group(1) if m else ""
 
 
-def _clean_contact_name(raw: str) -> str:
+def _clean_contact_name(raw: str, trust: bool = False) -> str:
     s = _strip_edges(clean_value(raw, 100))
     if not s:
         return ""
     s = re.split(r"\s{2,}", s)[0]
-    if re.search(r"\d|@|:", s) or _has_boilerplate(s):
+    if re.search(r"\d|@|:", s):
+        return ""
+    if not trust and _has_boilerplate(s):
         return ""
     # Titles like "Dr." are fine; reject caption phrases.
     parts = [p.strip(" ,;") for p in s.split() if p.strip(" ,;")]
     if not parts or len(parts) > 5:
         return ""
-    if _looks_like_caption(" ".join(parts)):
+    if not trust and _looks_like_caption(" ".join(parts)):
         return ""
     for p in parts:
         if not re.fullmatch(r"[A-Za-z][A-Za-z.'’\-]*,?", p):
             return ""
-        if p.strip(".,").lower() in _CAPTION_WORDS:
+        if not trust and p.strip(".,").lower() in _CAPTION_WORDS:
             return ""
     return " ".join(parts).strip(",")
 
@@ -771,8 +904,9 @@ def _column_candidates(hit: _LabelHit, lines: list[Line], col_x0: float, col_x1:
 
 def _make_observation(field: str, raw: str, page: int, method: str,
                       label_text: str, source: str, bbox: tuple[float, float, float, float],
-                      confidence: float, line_index: int, hint: str = "") -> Observation | None:
-    value = normalize_field_value(field, raw, label_text)
+                      confidence: float, line_index: int, hint: str = "",
+                      trust: bool = False) -> Observation | None:
+    value = normalize_field_value(field, raw, label_text, trust=trust)
     if not value:
         return None
     x0, y0, x1, y1 = bbox
@@ -788,11 +922,72 @@ def _make_observation(field: str, raw: str, page: int, method: str,
 # Widget hint extraction
 # ---------------------------------------------------------------------------
 
-def _field_for_hint(hint: str) -> str:
-    h = clean_value(hint, 100)
+# Exact-match hints for bare captions that the FIELD_PATTERNS regexes cannot
+# match on their own (e.g. "MI", "NPI", "Last", "Address", "Degrees").
+_BARE_HINT_FIELDS: dict[str, str] = {
+    "last": "last_name", "last name": "last_name", "surname": "last_name",
+    "first": "first_name", "first name": "first_name",
+    "middle": "middle_name", "middle name": "middle_name",
+    "mi": "middle_name", "middle initial": "middle_name",
+    "suffix": "suffix",
+    "degree": "degree", "degrees": "degree", "degree s": "degree",
+    "npi": "individual_npi",
+    "tax id": "tax_id", "tax id number": "tax_id",
+    "gender": "gender", "sex": "gender",
+    "dob": "dob", "birth date": "dob", "date of birth": "dob",
+    "ssn": "ssn", "social security number": "ssn",
+    "street": "street", "address": "street",
+    "city": "city", "state": "state", "zip": "zip", "zip code": "zip",
+    "county": "county",
+    "phone": "phone", "telephone": "phone", "phone number": "phone",
+    "fax": "fax", "fax number": "fax",
+    "email": "email", "e mail": "email", "email address": "email",
+    "office manager": "office_manager", "office administrator": "office_manager",
+    "name": "person_name",
+}
+
+_HINT_PLACEHOLDER_RE = re.compile(
+    r"(?:text\s*field|text|check\s*box|checkbox|radio|button|combo\s*box|"
+    r"entry|field|chkbox|chk\s*box|page|form)\b[\s_\-]*\d*[a-z]?",
+    re.I,
+)
+
+
+def _normalize_hint(hint: str) -> str:
+    """Canonicalise an AcroForm field name for label matching.
+
+    Handles ``p4_Last``, ``topmostSubform[0].Page1[0].TextField_3``,
+    ``LastName1a``, ``City_2``, ``MI1a`` and OCR-ish fragments.
+    """
+    h = clean_value(hint, 120)
     if not h:
         return ""
-    if re.fullmatch(r"(?:TextField|Text|Check\s*Box|CheckBox|Radio|Button)?[\s_\-]*\d*", h, re.I):
+    h = re.sub(r"(?i)^topmostsubform\s*\[\s*\d*\s*\]\s*\.", "", h)
+    h = re.sub(r"(?i)^page\s*\d*\s*\[\s*\d*\s*\]\s*\.?", "", h)
+    h = re.sub(r"^p\d+[_\.]", "", h)
+    h = h.replace("_", " ")
+    # Split CamelCase ("LastName" -> "Last Name", "GroupBusiness" -> "Group Business").
+    h = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", h)
+    h = re.sub(r"\s+", " ", h).strip()
+    # Strip trailing index suffixes: "City 2", "MI1a", "Name 199", "III.0".
+    h = re.sub(r"[.\s]*\d+[a-z]?[.\s]*$", "", h)
+    h = re.sub(r"\s+", " ", h).strip()
+    # OCR-ish fragments seen in real AcroForm names.
+    h = re.sub(r"(?i)\bmed\s*caid\b", "Medicaid", h)
+    h = re.sub(r"(?i)\bmed\s*care\b", "Medicare", h)
+    h = re.sub(r"(?i)\bprov\s*der\b", "Provider", h)
+    h = re.sub(r"(?i)\bnpid\b", "NPI", h)
+    return h.strip()
+
+
+def _field_for_hint(hint: str) -> str:
+    h = _normalize_hint(hint)
+    if not h:
+        return ""
+    low = h.lower()
+    if low in _BARE_HINT_FIELDS:
+        return _BARE_HINT_FIELDS[low]
+    if _HINT_PLACEHOLDER_RE.fullmatch(h) or re.fullmatch(r"\d+[a-z]?", h):
         return ""
     best: tuple[int, int, int, str] | None = None
     for prio, field in enumerate(FIELD_PATTERNS):
@@ -803,21 +998,47 @@ def _field_for_hint(hint: str) -> str:
         if not m:
             continue
         # Prefer longer matched labels, then earlier start, then specific fields.
-        key = (-(m.end() - m.start()), m.start(), prio, field)
         cand = (-(m.end() - m.start()), m.start(), prio, field)
         if best is None or (cand[0], cand[1], cand[2]) < (best[0], best[1], best[2]):
             best = cand
-    return best[3] if best else ""
+    if best:
+        return best[3]
+    # Bare first token ("MI 1a", "Last 2", "Degrees") when nothing else matched.
+    toks = low.split()
+    if toks and toks[0] in _BARE_HINT_FIELDS:
+        return _BARE_HINT_FIELDS[toks[0]]
+    return ""
 
 
-def _hint_observations(doc: Document) -> list[Observation]:
-    # CAQH-style AcroForm field names are frequently shifted fragments.  Only
-    # unambiguous person-name hints are trusted; all other fields are read
-    # from the printed labels so a stray widget name cannot inject a wrong ID.
+def _checkbox_hint_keys(doc: Document) -> set[tuple[int, str]]:
+    """(page, name) keys of checkbox/radio/button widgets — never trusted as hints."""
+    out: set[tuple[int, str]] = set()
+    for cb in (doc.metadata.get("checkboxes") or [] if doc.metadata else []):
+        t = (cb.get("type") or "").lower()
+        if "check" in t or "radio" in t or "button" in t or "sign" in t:
+            try:
+                page_no = int(cb.get("page") or 0)
+            except Exception:
+                page_no = 0
+            out.add((page_no, (cb.get("name") or "").strip().lower()))
+    return out
+
+
+def _hint_observations(doc: Document, trust_hints: str = "person") -> list[Observation]:
+    # trust_hints:
+    #   "none"   -> ignore widget-name hints entirely.
+    #   "person" -> only unambiguous person-name hints (CAQH-style AcroForm
+    #               names are frequently shifted fragments; other fields are
+    #               read from the printed labels).
+    #   "all"    -> trust every hint that maps to a known field.
+    if trust_hints == "none":
+        return []
+    trusted_all = trust_hints == "all"
     trusted_hint_fields = {
         "last_name", "first_name", "middle_name",
         "other_last_name", "other_first_name", "other_middle_name",
     }
+    cb_keys = _checkbox_hint_keys(doc)
     out: list[Observation] = []
     for page in doc.pages:
         for li, line in enumerate(page.lines):
@@ -825,13 +1046,17 @@ def _hint_observations(doc: Document) -> list[Observation]:
                 hint = getattr(tok, "hint", "") or ""
                 if not hint or tok.source != "widget":
                     continue
+                if (page.number, hint.strip().lower()) in cb_keys:
+                    continue
                 field = _field_for_hint(hint)
-                if field not in trusted_hint_fields:
+                if not field:
+                    continue
+                if not trusted_all and field not in trusted_hint_fields:
                     continue
                 obs = _make_observation(
                     field, tok.text, page.number, "widget_hint",
                     hint, "widget", (tok.x0, tok.y0, tok.x1, tok.y1),
-                    0.96, li, hint=hint,
+                    0.96, li, hint=hint, trust=True,
                 )
                 if obs:
                     out.append(obs)
@@ -842,8 +1067,12 @@ def _hint_observations(doc: Document) -> list[Observation]:
 # Main extraction entry point
 # ---------------------------------------------------------------------------
 
-def extract_observations(doc: Document) -> list[Observation]:
-    """Extract all valid label-anchored observations from a Document."""
+def extract_observations(doc: Document, trust_hints: str = "person") -> list[Observation]:
+    """Extract all valid label-anchored observations from a Document.
+
+    ``trust_hints`` controls how much AcroForm field-name hints are trusted:
+    "none" | "person" (default) | "all".
+    """
     observations: list[Observation] = []
     boundary_rx = boundary_regex()
 
@@ -922,7 +1151,7 @@ def extract_observations(doc: Document) -> list[Observation]:
                             break
 
     # AcroForm field-name hints (dedupe exact duplicates later for efficiency).
-    hint_obs = _hint_observations(doc)
+    hint_obs = _hint_observations(doc, trust_hints)
     observations.extend(hint_obs)
 
     # Remove exact duplicates (same field/value/page/method/line) keeping the

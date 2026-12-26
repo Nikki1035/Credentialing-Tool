@@ -1,6 +1,6 @@
 # Provider OCR Tool
 
-**Local-only, label/layout-aware provider-data extraction tool** for CAQH/state credentialing forms.
+**Local-only, label/layout-aware provider-data extraction tool** for CAQH and state credentialing forms.
 
 > **Important**: All processing stays on `127.0.0.1:5000`. No external or cloud calls are made. Uploaded files are processed locally and deleted after extraction.
 
@@ -8,14 +8,34 @@
 
 ## Overview
 
-Extracts provider identity and all tax-specific location details from credentialing forms, returning only data tied to the requested Tax ID. Handles multiple locations (primary, secondary, covering, additional), cross-page associations, and varied provider name formats. Designed for the following form types:
+Extracts provider identity and every practice location from credentialing forms, driven by **field labels and content — never page numbers or fixed positions** — so shuffled / jumbled page order does not change the result. Returns data grouped by Tax ID, with a single global Tax ID assigned to locations that have none of their own.
 
-- **CAQH Provider Application** (43 pages, native/widgets)
-- **NH CAQH Provider Data Form** (2-page OCR-only)
-- **Illinois Standard Form** (41 pages, handwritten)
-- **Louisiana Standardized Credentialing Application** (10 pages)
-- **Texas Standardized Credentialing Application** (20 pages)
-- **Generic / Auto-detect** fallback
+### Supported forms (auto-detected)
+
+| Form type key | Form | Kind |
+|---|---|---|
+| `caqh_application` | CAQH Provider Application (Std. App. v5/v6, paper + widget versions) | provider |
+| `nh_caqh_data_form` | NH Care BH Care CAQH Provider Data Form | provider |
+| `kentucky_kaper` | Kentucky KAPER-1 Provider Evaluation / Reevaluation | provider |
+| `louisiana_standardized` | Louisiana Standardized Credentialing Application | provider |
+| `texas_standard` | Texas Standardized Credentialing Application (LHL-234) | provider |
+| `oklahoma_uniform` | Oklahoma Uniform Credentialing Application | provider |
+| `mississippi_participating` | Mississippi Participating Physician Application | provider |
+| `north_carolina_uniform` | North Carolina Uniform Provider Credentialing Application | provider |
+| `new_jersey_mc5` | New Jersey MC-5 Universal Physician Application | provider |
+| `new_jersey_mc6` | New Jersey MC-6 Physician Recredentialing Application | provider |
+| `illinois_standard` | Illinois Uniform Health Care & Hospital Credentials Form (Appendix A) | provider |
+| `illinois_recredentialing` | Illinois Uniform Recredentialing Form (Appendix B) | provider |
+| `illinois_update` | Illinois Uniform Updating Form (Appendix C) | provider |
+| `oregon_application` | Oregon Practitioner Credentialing Application (MSC 9048) | provider |
+| `oregon_recredentialing` | Oregon Practitioner Recredentialing Application (MSC 9048R) | provider |
+| `generic` | Label-driven fallback for anything else | provider |
+| `kentucky_code_lists` | Kentucky KAPER-1 Code Lists | **reference** |
+| `louisiana_bulletin` | Louisiana Bulletin – Standardized Credentialing Update | **reference** |
+| `new_jersey_instructions` | New Jersey MC-5 / MC-6 Instructions | **reference** |
+| `caqh_quick_reference` | CAQH Quick Reference Guide | **reference** |
+
+**Reference documents** (code lists, bulletins, instruction guides) are detected and reported with `formType.kind = "reference"` and carry no provider data.
 
 ---
 
@@ -23,45 +43,36 @@ Extracts provider identity and all tax-specific location details from credential
 
 | Feature | Description |
 |---|---|
-| **Field extraction** | Label-anchored, not fixed coordinates. Fields may appear on separate pages in any order. |
-| **Form detection** | Auto-detects form type from content (CAQH, NH, IL, LA, TX, generic). |
-| **Tax ID filtering** | Query a specific Tax ID; only locations/roles belonging to that Tax ID are returned. |
-| **Multiple locations** | Primary, secondary, covering #1–3, and supplemental LOCATION# bundles grouped by Tax ID. |
-| **Name/credential handling** | CAQH comb-above widget-hint name swaps (e.g. First=Arthur, Last=Vance, Middle=Pendelton). |
-| **Degree/suffix validation** | Accepts only plausible credentials (MD, DO, PhD, etc.); rejects OCR noise. |
-| **Low-confidence OCR notes** | Handwritten/poor-quality OCR values are surfaced with evidence, not forced. |
-| **Form-type chooser** | UI shows available forms; user can select or use auto-detect. |
-| **JSON API** | `/api/extract` multipart upload, `/api/health`, `/api/forms`. |
+| **Label-driven extraction** | Values are read from positioned text relative to their printed label (same-line / above / below) or from AcroForm widget field-name hints. No page-number or absolute-position dependencies. |
+| **Weighted form detection** | Each registry entry has weighted detection patterns; the best score wins with tie-breaks encoded by registry order. Returns `confidence` and `inputMode` (`text` / `text_scanned` / `handwritten` / `mixed`). |
+| **Page-order independence** | Locations are segmented by document-order heading/label anchors (`Primary Practice Location`, `Secondary Office`, `LOCATION # N`, `Attachment F – Other Practice Locations`, `Section H/I …`), so shuffled pages yield identical results. |
+| **Tax ID handling** | Normalises every Tax ID to `XX-XXXXXXX`. Each location keeps its own Tax ID; a single global provider Tax ID is assigned to locations that have none. A queried Tax ID that is not found returns `status = "no_match"` with a blanked provider. |
+| **Widget vs. chrome** | On AcroForm PDFs the native text layer is form chrome; entered values come from widgets/OCR, so text-source observations are dropped to keep blank forms clean. |
+| **Multiple locations** | Primary, secondary, additional and covering #1–N, grouped into `taxProfiles` (locations without a Tax ID appear under `taxId: ""`, shown as "Unspecified"). |
+| **Exports** | Excel (`.xlsx`, Provider + Locations sheets), CSV (legacy Provider-Data-Manager columns), and JSON. |
+| **Local-only** | Flask server on `127.0.0.1:5000`; uploads deleted after extraction. |
 
 ---
 
 ## Requirements
 
 - Python 3.10+
-- See `requirements.txt` for full dependency list.
-- Tesseract OCR must be installed on the system (Windows installer or package manager).
+- See `requirements.txt` (Flask, PyMuPDF, pytesseract, openpyxl, Pillow).
+- Tesseract OCR installed and on `PATH` (auto-configured by `extractor/ingest.py` on Windows).
+- Ghostscript (optional, for some PDF conversions).
 
 ---
 
 ## Quick Start
 
 ```bash
-# 1. Install dependencies
 pip install -r requirements.txt
 
-# 2. Install Tesseract OCR on Windows:
-#    Download from https://github.com/UB-Mannheim/tesseract/wiki
-#    Or: choco install tesseract  /  scoop install tesseract
+# Windows: make sure Tesseract is on PATH, e.g.
+#   set PATH=%PATH%;C:\Program Files\Tesseract-OCR
 
-# 3. Start the server
-cd forms\PROVIDER OCR TOOL
 python server.py
-
-# 4. Open http://127.0.0.1:5000 in your browser
-#    - Upload a form PDF/DOCX/image
-#    - Select form type (or Auto-detect)
-#    - Enter optional Tax ID to filter
-#    - View provider summary, locations by Tax ID, low-confidence notes
+# Open http://127.0.0.1:5000
 ```
 
 ---
@@ -70,157 +81,89 @@ python server.py
 
 | Endpoint | Method | Description |
 |---|---|---|
-| `/api/health` | GET | Returns `{"status": "ok"}` |
-| `/api/forms` | GET | Returns form-type chooser config |
-| `/api/extract` | POST | Multipart form-data: `files` (PDF/DOCX/image), `formType` (optional), `taxId` (optional) |
+| `/api/health` | GET | `{"status": "ok"}` |
+| `/api/forms` | GET | Registry-driven form-type chooser (provider forms + generic; reference docs excluded) |
+| `/api/extract` | POST | Multipart: `files` (one or more PDF/DOCX/image), optional `formType`, optional `taxId` |
+| `/api/export-excel` | POST | JSON extraction result(s) → `.xlsx` |
 
-**Response shape** (simplified):
+**Response shape** (single file; multiple files return `{"results": [...]}`):
 
 ```json
 {
   "status": "success",
-  "formType": { "key": "caqh_application", "label": "CAQH Provider Application", "confidence": 1, "requested": "auto" },
+  "fileName": "form.pdf",
+  "formType": {
+    "key": "nh_caqh_data_form",
+    "label": "NH CAQH Provider Data Form",
+    "kind": "provider",
+    "confidence": 0.97,
+    "requested": "auto",
+    "inputMode": "text_scanned",
+    "detectionDetails": { "matched_patterns": [ … ], "ocr_pages": [1, 2] }
+  },
   "taxIdQuery": "74-1234567",
   "taxIdsFound": ["74-1234567"],
   "queryMatched": true,
-  "availableTaxIds": ["74-1234567"],
   "taxProfiles": [
     {
       "taxId": "74-1234567",
       "roles": ["primary", "secondary"],
       "totalLocations": 2,
-      "locations": [
-        {
-          "id": "loc_74-1234567_primary_0",
-          "role": "primary",
-          "street": "456 Magnolia Blossom Blvd",
-          "suite": "200",
-          "city": "Baton Rouge",
-          "state": "LA",
-          "zip": "70808",
-          "phone": "(225) 555-0144",
-          "groupNpis": ["1098765432"],
-          "individualNpi": "1982736450",
-          "taxId": "74-1234567",
-          "taxIdRole": "primary",
-          "pages": [1, 7, 8, 9, 10],
-          "evidence": [{"field": "street", "confidence": 0.95}],
-          "confidence": 0.92,
-          "low_confidence": false,
-          "notes": []
-        }
-      ],
-      "confidence": 0.95
+      "locations": [ … ],
+      "confidence": 0.9
     }
   ],
+  "lowConfidence": [ … ],
+  "notes": [ … ],
   "provider": {
-    "name": "Arthur Vance",
-    "npi": "1982736450",
-    "caqh_id": "15489320",
-    "specialties": ["Family Medicine"],
-    "board": { "name": "American Board of Family Medicine (ABFM)", "expiration": "01/02/2036" }
-  },
-  "lowConfidence": ["..."],
-  "notes": ["..."]
+    "name": "Jane Doe", "first_name": "Jane", "last_name": "Doe",
+    "individual_npi": "1982736450", "tax_id": "74-1234567",
+    "primary_location": { "street": "…", "city": "…", "state": "…", "zip": "…" },
+    "secondary_locations": [ … ]
+  }
 }
 ```
 
----
+Reference documents return `status: "reference"`, `formType.kind: "reference"`, an empty `provider`, and a `reference` metadata block.
 
-## Supported Forms
+### Provider output contract
 
-### CAQH Provider Application
-- 43 pages, native/widgets format.
-- Comb-above name rows (values sit above captions).
-- Widget hints for person names are trusted; name swapping via `above`/`widget_hint` reveals true identity.
-- Primary practice location (pp. 7–10) + supplemental LOCATION# bundles (pp. 25–29).
-
-### NH CAQH Provider Data Form
-- 2-page OCR-only (no native text).
-- High-confidence same-line OCR observations.
-- Single Tax ID applies to all locations.
-- Primary + secondary + covering locations #1–3.
-
-### Illinois Standard Form
-- 41 pages, handwritten.
-- Poor OCR quality; all values reported as low-confidence with manual verification recommended.
-- Section K primary site, p27 practitioner tax IDs, p29/L/m35 business arrangements.
-
-### Louisiana Standardized Credentialing Application
-- 10 pages.
-- `PRIMARY/SECOND/THIRD/FOURTH PRACTICE LOCATION` blocks spanning 1–2 pages each.
-- Each block: Physical Address, Billing Address, Correspondence Address, Medical Records Address, Office Hours table.
-- Separate Home fields from practice locations; multiple Tax IDs per location block.
-
-### Texas Standardized Credentialing Application
-- 20 pages.
-- Section I individual (p1), practice location (p6–7), Attachment F additional locations (p18–19).
-- Tax ID + Group number/Name corresponding.
-- Hours table (Mon–Sun), accessibility/languages sections.
-
-### Generic / Auto-detect
-- Label/proximity fallback across all pages.
-- Works on DOCX, images, and any PDF with printed labels.
+`provider` contains only the agreed field set (identity, NPIs, specialties/board, license, demographics, locations, contact, `tax_id`/`caqh_id`/`dea_number`, practice name, alias/other names, handicap-accessibility flags, telemedicine/teledentistry availability, billing address). Removed fields (`individual_tax_id`, `group_tax_id`, `primary_tax_id`, `upin`, `group_number`, `group_corporate_name`, `billing_company`, `department_name`, `check_payable_to`, `building_name`, `home_*`, telemedicine hours/consent/platform/capabilities) are **not** emitted.
 
 ---
 
 ## Extraction Architecture
 
 ```
-ingestion → lines/geometry → label-anchored field extraction → 
-location/tax/business-arrangement segmentation → 
-Tax ID filtering + confidence/source pages → provider summary
+ingest → lines/geometry → label-anchored observations →
+registry detection → heading/label location segmentation →
+Tax-ID resolution + provider summary → server merge → UI / exports
 ```
 
-1. **Ingestion** (`ingest.py`): PDF text + form widgets + OCR (Tesseract psm 6 full-page, psm 11 ink-only). Native labels suppress OCR copies; coloured-ink overlay scans get a secondary psm 11 pass.
+1. **Ingestion** (`ingest.py`): native text + AcroForm widget values + OCR (Tesseract psm 6 full-page, psm 11 coloured-ink-only). Every widget (incl. empty ones) is recorded in `metadata["checkboxes"]`.
 
-2. **Line segmentation** (`models.py`): Tokens clustered into visual lines by vertical overlap and centre-y.
+2. **Line segmentation** (`models.py`): tokens clustered into visual lines by vertical overlap / centre-y.
 
-3. **Label discovery** (`labels.py` + `fields.py`): Canonical label regexes find labels on each line; values read same-line/above/below/widget-hint.
+3. **Observations** (`labels.py` + `fields.py`): canonical label regexes locate labels on each line; values are read same-line, above, below, or from widget field-name hints. Hint names are normalised (`p4_Last`, `topmostSubform[0].Page1[0].…`, `LastName1a`, `City_2`, CamelCase, OCR fragments). Checkbox/radio hints are excluded. Per-field validators reject boilerplate, caption phrases, option lists and instruction fragments.
 
-4. **Profile extraction** (`profiles.py`): Each form type knows which fields to extract, from which pages/sections, how to segment locations/tax IDs/arrangements.
+4. **Registry + detection** (`profiles.py`): `FORM_REGISTRY` is the single source of truth (key, label, family, kind, trust-hints mode, weighted patterns, extractor). `detect_form_type` scores every entry and tie-breaks by registry order.
 
-5. **Resolution** (`resolver.py`): Groups locations by Tax ID, filters by queried Tax ID, deduplicates, computes confidence/source/evidence, produces provider summary.
+5. **Segmentation** (`profiles.py`): locations are grouped by document-order heading/label anchors — never absolute pages. On AcroForm PDFs, text-source observations are dropped (they are form chrome); widget/OCR observations carry the values.
+
+6. **Resolution** (`resolver.py`): consumes the precomputed extraction once (no double extraction), normalises Tax IDs, assigns a single global Tax ID to unassigned locations, filters by the queried Tax ID, and builds the provider summary.
+
+7. **Server** (`server.py`): registry-driven chooser, one extraction per document, reference-doc handling, `taxProfiles` grouping (including an "Unspecified" group), Excel/CSV/JSON exports.
 
 ---
 
-## Degree Allowlist (fields.py)
+## Known limitations
 
-The `_clean_degree` function only accepts upper-case credential tokens from a curated list:
-
-```
-MD, DO, DPM, DC, DDS, DMD, PHD, PSYD, EDD, DNP, DSC, MSW, LCSW, LMSW, LICSW,
-MFT, LMFT, LPC, LPCC, MS, MED, MSC, MPH, MBA, MHA, RN, BSN, MSN, APRN, NP,
-FNP, AGNP, PMHNP, CNS, CRNA, CNM, PA, PAC, OD, AUD, DVM, PHARMD, RPH, JD
-```
-
-Lower-case OCR noise (e.g. `ing`, `caqh`, `note`, `arthur` as degree) is rejected.
-
----
-
-## Low-Confidence OCR Handling
-
-- Handwritten values are reported as low-confidence with raw OCR evidence.
-- `_clean_specialty` rejects boilerplate (`accepting`, `existing`, `patients`, etc.).
-- City/state/zip extraction on `above` values requires column bounds care (next-label cut).
-- The UI surfaces all low-confidence notes so users can verify.
-
----
-
-## UI
-
-The front-end (`public/index.html`, `app.css`, `app.js`) connects to the Flask server at `127.0.0.1:5000`.
-
-- Form-type chooser shows available forms.
-- Multi-file upload (PDF, DOCX, images).
-- Tax ID filter.
-- Provider summary card.
-- Tax-profile cards grouped by Tax ID with locations/roles.
-- Source pages, confidence, low-confidence OCR notice.
-- Export/search capabilities (basic).
+- **Widget-less paper forms** (NJ MC-5/MC-6, NC, MS) have no AcroForm signal, so a *blank* upload can still surface a few printed instruction fragments in secondary fields (e.g. specialty/board captions). Filled copies (scanned → OCR, or digitally typed) extract normally, and fake person-names are suppressed.
+- **Handwritten OCR** quality is inherently limited; low-confidence values are surfaced with evidence rather than forced.
+- Detection confidence reflects printed-text markers; a heavily altered form may need a manual `formType`.
 
 ---
 
 ## License
 
-Internal use. See LICENSE for details.
+Internal use.

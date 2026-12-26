@@ -10,11 +10,15 @@ from __future__ import annotations
 
 import os
 import uuid
+from collections import OrderedDict
 from typing import Optional
 
 from flask import Flask, request, jsonify, send_from_directory
 
-from extractor.profiles import extract_provider_data, detect_form_type
+from extractor.profiles import (
+    extract_form, extract_provider_data, detect_form_type,
+    get_form_entry, registry_choices, FORM_REGISTRY,
+)
 from extractor.resolver import resolve_provider
 from extractor.ingest import extract_pdf_pages, ExtractionError
 from extractor.models import Document
@@ -33,42 +37,146 @@ os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _save_uploaded_files(files) -> list[str]:
-    """Save uploaded files to the uploads folder. Returns list of filenames."""
-    saved: list[str] = []
+def _save_uploaded_files(files) -> list[tuple[str, str]]:
+    """Save uploaded files to the uploads folder.
+
+    Returns a list of ``(saved_path, original_filename)`` tuples so the API
+    can report the user's original file names.
+    """
+    saved: list[tuple[str, str]] = []
     for idx, f in enumerate(files):
         if not f or not f.filename:
             continue
-        # Read the binary data
         data = f.read()
         if len(data) > MAX_TOTAL_BYTES:
             raise ExtractionError(
                 f"Uploaded file {idx} exceeds {MAX_TOTAL_BYTES // (1024 * 1024)} MB limit."
             )
-        # Unique filename
         ext = os.path.splitext(f.filename)[1] or ".pdf"
         fname = f"{uuid.uuid4().hex}{ext}"
         fpath = os.path.join(UPLOAD_FOLDER, fname)
         with open(fpath, "wb") as out:
             out.write(data)
-        saved.append(fname)
+        saved.append((fpath, f.filename))
     return saved
 
 
 def _build_form_type_chooser() -> dict:
-    """Return the form-type chooser UI data."""
+    """Return the form-type chooser UI data (registry-driven; reference docs
+    are excluded because they carry no provider data)."""
     return {
         "key": "formType",
         "label": "Form Type",
-        "options": [
-            {"key": "caqh_application", "label": "CAQH Provider Application"},
-            {"key": "nh_caqh_data_form", "label": "NH CAQH Provider Data Form"},
-            {"key": "illinois_standard", "label": "Illinois Standard Form"},
-            {"key": "louisiana_standardized", "label": "Louisiana Standardized Credentialing Application"},
-            {"key": "texas_standard", "label": "Texas Standardized Credentialing Application"},
-            {"key": "generic", "label": "Generic / Auto-detect"},
-        ],
+        "options": registry_choices(),
     }
+
+
+# Canonical provider output fields (the API contract).  Anything a profile
+# extracts outside this set is not echoed in ``provider``.
+_PROVIDER_FIELDS = [
+    # Identity
+    "provider_name", "first_name", "last_name", "middle_name", "full_name",
+    # NPIs
+    "individual_npi", "group_npi", "npi", "npi_1",
+    # Specialties / board
+    "primary_specialty", "secondary_specialty", "specialty",
+    "board_name", "board_expiration_date",
+    # License
+    "license_number", "license_state", "license_expiration_date",
+    # Demographics
+    "dob", "ssn", "gender",
+    # Primary location (flat) + nested location containers
+    "primary_location", "street", "suite", "city", "state", "zip", "county",
+    "secondary_location", "secondary_locations", "covering_locations", "taxonomy",
+    # Contact
+    "phone", "fax", "email", "office_manager", "billing_contact",
+    # IDs
+    "tax_id", "caqh_id", "dea_number",
+    # Practice
+    "practice_name", "group_name_tax",
+    # Alias / AKA / other names
+    "alias_name", "aka", "other_first_name", "other_last_name",
+    "other_middle_name", "suffix",
+    # Handicap accessibility
+    "handicap_accessible", "accessibility_features", "parking_accessible",
+    "entrance_accessible", "restroom_accessible", "exam_room_accessible",
+    "elevator_accessible", "ramp_accessible",
+    # Telemedicine / teledentistry
+    "telemedicine", "teledentistry",
+    # Billing address
+    "billing_address", "billing_address_line2", "billing_city", "billing_state",
+    "billing_zip", "billing_country", "billing_phone", "billing_email",
+    "billing_contact_title", "w9_billing_address", "w9_name",
+]
+
+_LOCATION_VALUE_KEYS = [
+    "street", "suite", "city", "state", "zip", "county", "phone", "fax",
+    "email", "hours", "group_npi", "tax_id", "practice_name", "office_manager",
+    "billing_contact",
+]
+
+
+def _has_location_data(loc: dict) -> bool:
+    return bool(loc) and any(
+        (loc.get(k) or "") not in ("", None) for k in _LOCATION_VALUE_KEYS
+    )
+
+
+def _build_provider_info(resolved: dict) -> dict:
+    """Merge resolver fields + locations into the flat provider contract."""
+    fields = dict(resolved.get("fields") or {})
+    locations = resolved.get("locations") or []
+
+    primary = next((l for l in locations if l.get("role") == "primary"), None)
+    if primary is None and locations:
+        primary = locations[0]
+    secondary = [l for l in locations if l.get("role") in ("secondary", "additional")]
+    covering = [l for l in locations if l.get("role") == "covering"]
+
+    info: dict = {}
+    # Flat scalar fields from the extraction.
+    for key in _PROVIDER_FIELDS:
+        if key in fields and fields[key] not in (None, "", []):
+            info[key] = fields[key]
+
+    if primary and _has_location_data(primary):
+        info["primary_location"] = primary
+        for k in ("street", "suite", "city", "state", "zip", "county",
+                  "phone", "fax", "email", "office_manager", "billing_contact"):
+            if not info.get(k) and primary.get(k):
+                info[k] = primary[k]
+    if secondary:
+        info["secondary_locations"] = [l for l in secondary if _has_location_data(l)]
+    if covering:
+        info["covering_locations"] = [l for l in covering if _has_location_data(l)]
+
+    # Tax id fallback: field -> primary location -> single discovered tax id.
+    if not info.get("tax_id"):
+        if primary and primary.get("tax_id"):
+            info["tax_id"] = primary["tax_id"]
+        else:
+            found = resolved.get("tax_ids_found") or []
+            if len(found) == 1:
+                info["tax_id"] = found[0]
+
+    # Name aliases.
+    if not info.get("provider_name"):
+        fn = fields.get("first_name", "")
+        ln = fields.get("last_name", "")
+        if fn or ln:
+            info["provider_name"] = f"{fn} {ln}".strip()
+    if info.get("provider_name"):
+        info["name"] = info["provider_name"]
+        info.setdefault("full_name", info["provider_name"])
+    if not info.get("individual_npi") and fields.get("individual_npi"):
+        info["individual_npi"] = fields["individual_npi"]
+    # Only emit the npi aliases when there is an actual NPI value.
+    npi_val = info.get("individual_npi") or info.get("group_npi") or fields.get("individual_npi")
+    if npi_val:
+        info.setdefault("npi", npi_val)
+        info.setdefault("npi_1", npi_val)
+
+    return info
 
 
 # ---------------------------------------------------------------------------
@@ -243,24 +351,25 @@ def api_extract() -> dict:
                 "error": f"Too many files. Maximum {MAX_FILES} allowed.",
             }, 400
 
-        # Save uploaded files and read data
-        saved_filenames = _save_uploaded_files(uploaded_files)
+        # Save uploaded files and read data (keep original names for display)
+        saved_files = _save_uploaded_files(uploaded_files)
         doc_data_list: list[tuple[bytes, str]] = []
-        for fname in saved_filenames:
-            fpath = os.path.join(UPLOAD_FOLDER, fname)
+        for fpath, original_name in saved_files:
             with open(fpath, "rb") as f:
                 data = f.read()
-            doc_data_list.append((data, fname))
+            doc_data_list.append((data, original_name))
 
         # Clean up uploaded files
-        for fname in saved_filenames:
+        for fpath, _original in saved_files:
             try:
-                os.remove(os.path.join(UPLOAD_FOLDER, fname))
+                os.remove(fpath)
             except Exception:
                 pass
 
         # --- Parse formType and taxId ---
-        form_type: Optional[str] = request.form.get("formType", None)
+        requested_form_type: Optional[str] = request.form.get("formType", None)
+        if requested_form_type == "auto":
+            requested_form_type = None
         tax_id_query: Optional[str] = request.form.get("taxId", None)
 
         # --- Extract from each file ---
@@ -270,93 +379,59 @@ def api_extract() -> dict:
                 # ingest -> Document
                 doc = extract_pdf_pages(data, fname)
 
-                # Optional: if formType is "auto", detect it
-                if form_type == "auto" or form_type is None:
-                    form_type = None  # Let extract_provider_data handle auto-detection
+                # One extraction per document, shared by the resolver.
+                extraction = extract_form(doc, form_type=requested_form_type)
+                resolved = resolve_provider(
+                    doc, tax_id_query=tax_id_query, extraction=extraction
+                )
 
-                # Extract provider data using the appropriate profile (handles auto-detection)
-                result = extract_provider_data(doc, form_type=form_type, tax_id_query=tax_id_query)
-
-                # Also run the resolver for Tax ID grouping/filtering
-                resolved = resolve_provider(doc, tax_id_query=tax_id_query)
-
-                # Merge results: use extract_provider_data for provider fields,
-                # resolver for location/tax ID grouping
-                # Build provider dict from profiles extraction (form-specific)
-                provider_info: dict = {}
-                # EXACT FIELDS REQUESTED - Clean output with all required fields
-                for key in [
-                    # Identity
-                    "provider_name", "first_name", "last_name", "middle_name", "full_name",
-                    # NPIs
-                    "individual_npi", "group_npi", "npi", "npi_1",
-                    # Specialties
-                    "primary_specialty", "secondary_specialty", "specialty",
-                    "board_name", "board_expiration_date",
-                    # License
-                    "license_number", "license_state", "license_expiration_date",
-                    # Demographics
-                    "dob", "ssn", "gender",
-                    # Primary location
-                    "primary_location", "street", "suite", "city", "state", "zip", "county",
-                    # Secondary locations
-                    "secondary_location", "secondary_locations", "covering_locations", "taxonomy",
-                    # Contact
-                    "phone", "fax", "email", "office_manager", "billing_contact",
-                    # IDs
-                    "tax_id", "caqh_id", "dea_number",
-                    # Practice
-                    "practice_name", "group_name_tax",
-                    # Alias/AKA/Other names
-                    "alias_name", "aka", "other_first_name", "other_last_name", "other_middle_name",
-                    "suffix",
-                    # Handicap Accessibility
-                    "handicap_accessible", "accessibility_features", "parking_accessible",
-                    "entrance_accessible", "restroom_accessible", "exam_room_accessible",
-                    "elevator_accessible", "ramp_accessible",
-                    # Telemedicine/Teledentistry
-                    "telemedicine", "teledentistry",
-                    # Billing Address (from W9 or application)
-                    "billing_address", "billing_address_line2", "billing_city",
-                    "billing_state", "billing_zip", "billing_country",
-                    "billing_phone", "billing_contact", "billing_email",
-                    "billing_contact_title", "w9_billing_address", "w9_name",
-                ]:
-                    if key in result:
-                        provider_info[key] = result[key]
-                # Map profile-specific location keys to the common output shape
-                if "primary_location" not in provider_info and result.get("primary_practice_location"):
-                    provider_info["primary_location"] = result["primary_practice_location"]
-                if not provider_info.get("secondary_locations") and result.get("supplemental_locations"):
-                    provider_info["secondary_locations"] = [
-                        loc for loc in result["supplemental_locations"]
-                        if any(v for v in loc.values() if v not in (None, ""))
-                    ]
-                # If provider_name not set, build from first/last name
-                if "provider_name" not in provider_info:
-                    fn = result.get("first_name", "")
-                    ln = result.get("last_name", "")
-                    if fn or ln:
-                        provider_info["provider_name"] = f"{fn} {ln}".strip()
-                # Also add "name" alias for compatibility
-                if "provider_name" in provider_info:
-                    provider_info["name"] = provider_info["provider_name"]
-                
-                # Extract detection info from result
-                detection = result.get("detection", {})
-                detected_form_type = detection.get("form_type", result.get("form_type", "generic"))
+                entry = get_form_entry(extraction.get("form_type"))
+                detection = extraction.get("detection", {})
+                detected_form_type = extraction.get("form_type", "generic")
                 detected_confidence = detection.get("confidence", 1.0)
                 input_mode = detection.get("input_mode", "unknown")
                 detection_details = detection.get("detection_details", {})
-                
+                form_label = entry.get("label", detected_form_type.replace("_", " ").title())
+                form_kind = entry.get("kind", "provider")
+
+                # Reference documents carry no provider data.
+                if form_kind == "reference" or resolved.get("status") == "reference":
+                    all_results.append({
+                        "status": "reference",
+                        "fileName": fname,
+                        "formType": {
+                            "key": detected_form_type,
+                            "label": form_label,
+                            "kind": "reference",
+                            "confidence": round(detected_confidence, 3),
+                            "requested": requested_form_type or "auto",
+                            "inputMode": input_mode,
+                            "detectionDetails": detection_details,
+                        },
+                        "taxIdQuery": tax_id_query,
+                        "taxIdsFound": [],
+                        "queryMatched": False,
+                        "taxProfiles": [],
+                        "lowConfidence": [],
+                        "notes": resolved.get("notes", []) or [
+                            "Reference document — no provider data extracted."
+                        ],
+                        "provider": {},
+                        "reference": resolved.get("reference", {}),
+                    })
+                    continue
+
+                provider_info = _build_provider_info(resolved)
+
                 merged: dict = {
                     "status": resolved.get("status", "success"),
                     "fileName": fname,
                     "formType": {
                         "key": detected_form_type,
-                        "label": detected_form_type.replace("_", " ").title(),
+                        "label": form_label,
+                        "kind": form_kind,
                         "confidence": round(detected_confidence, 3),
-                        "requested": form_type or "auto",
+                        "requested": requested_form_type or "auto",
                         "inputMode": input_mode,
                         "detectionDetails": detection_details,
                     },
@@ -369,26 +444,29 @@ def api_extract() -> dict:
                     "provider": provider_info,
                 }
 
-                # Build taxProfiles from resolved locations grouped by tax ID
+                # Build taxProfiles from resolved locations grouped by Tax ID.
+                # Locations without a Tax ID are grouped under "" (shown as
+                # "Unspecified" in the UI) rather than dropped.
+                locs = resolved.get("locations", [])
+                grouped: "OrderedDict[str, list]" = OrderedDict()
+                for loc in locs:
+                    grouped.setdefault(loc.get("tax_id") or "", []).append(loc)
+                ordered_tids = [t for t in resolved.get("available_tax_ids", []) if t in grouped]
+                for t in grouped:
+                    if t not in ordered_tids:
+                        ordered_tids.append(t)
                 tax_profiles: list[dict] = []
-                for tax_id_val in resolved.get("available_tax_ids", []):
-                    # Get locations for this tax ID
-                    tx_locs = [
-                        loc
-                        for loc in resolved.get("locations", [])
-                        if loc.get("tax_id") == tax_id_val
-                    ]
-                    # Get roles for this tax ID
-                    roles: set[str] = set()
-                    for loc in tx_locs:
-                        roles.add(loc.get("role", "additional"))
+                for tid in ordered_tids:
+                    tx_locs = grouped[tid]
+                    roles = sorted({l.get("role", "additional") for l in tx_locs})
+                    confs = [l.get("confidence", 0.8) for l in tx_locs]
                     tax_profiles.append(
                         {
-                            "taxId": tax_id_val,
-                            "roles": sorted(roles),
+                            "taxId": tid,
+                            "roles": roles,
                             "totalLocations": len(tx_locs),
                             "locations": tx_locs,
-                            "confidence": 1.0,
+                            "confidence": round(sum(confs) / len(confs), 3) if confs else 1.0,
                         }
                     )
                 merged["taxProfiles"] = tax_profiles
@@ -400,7 +478,7 @@ def api_extract() -> dict:
                     {
                         "error": str(e),
                         "fileName": fname,
-                        "formType": {"key": "generic", "label": "Generic", "confidence": 0.0, "requested": form_type or "auto"},
+                        "formType": {"key": "generic", "label": "Generic", "kind": "provider", "confidence": 0.0, "requested": requested_form_type or "auto"},
                     }
                 )
             except Exception as e:
@@ -408,7 +486,7 @@ def api_extract() -> dict:
                     {
                         "error": f"Unexpected error: {str(e)}",
                         "fileName": fname,
-                        "formType": {"key": "generic", "label": "Generic", "confidence": 0.0, "requested": form_type or "auto"},
+                        "formType": {"key": "generic", "label": "Generic", "kind": "provider", "confidence": 0.0, "requested": requested_form_type or "auto"},
                     }
                 )
 

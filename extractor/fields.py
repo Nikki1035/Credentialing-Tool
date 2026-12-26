@@ -556,8 +556,12 @@ def normalize_field_value(field: str, raw: object, label_text: str = "",
     if field == "zip":
         return extract_zip(text)
 
-    if field in {"phone", "fax", "billing_phone"}:
+    if field in {"phone", "fax", "billing_phone", "billing_fax"}:
         return extract_phone_labeled(text)
+
+    if field in {"accepting_new_patients", "handicap_accessible",
+                 "telemedicine", "teledentistry"}:
+        return _clean_yes_no(text)
 
     if field == "email":
         return extract_email(text)
@@ -606,6 +610,27 @@ def normalize_field_value(field: str, raw: object, label_text: str = "",
 
     # Generic fallback for additional labels.
     return _clean_plain_text(text, max_len=160)
+
+
+def _clean_yes_no(raw: str) -> str:
+    """Normalise a Yes/No questionnaire answer.
+
+    Printed option rows ("Yes No") and N/A responses are ambiguous/empty and
+    return "" so blank forms stay clean; a single clear answer wins.
+    """
+    s = _strip_edges(clean_value(raw, 60))
+    if not s:
+        return ""
+    low = s.lower()
+    if re.search(r"\bn\s*/\s*a\b|\bna\b|\bnot\s+applicable\b", low):
+        return ""
+    yes = bool(re.search(r"\byes\b|\byes\.|\by\b", low))
+    no = bool(re.search(r"\bno\b|\bnone\b|\bn\b", low))
+    if yes and not no:
+        return "Yes"
+    if no and not yes:
+        return "No"
+    return ""
 
 
 def _clean_gender(raw: str) -> str:
@@ -1092,6 +1117,14 @@ def extract_observations(doc: Document, trust_hints: str = "person") -> list[Obs
                 raw = text[hit.end:seg_end] if seg_end > hit.end else ""
                 # Trim a leading separator that the label regex did not eat.
                 raw = raw.lstrip(" \t:;,-–—#*=|")
+                # A filled widget's value is also rendered as appearance-stream
+                # text on the same visual line; collapse an exact "X X" doubling
+                # back to "X" (two different adjacent widgets are untouched).
+                _words = raw.split()
+                if len(_words) >= 4 and len(_words) % 2 == 0:
+                    _h = len(_words) // 2
+                    if _words[:_h] == _words[_h:]:
+                        raw = " ".join(_words[:_h])
                 if raw.strip():
                     # Find contributing tokens for source/bbox.
                     span_end = next_start if next_start < len(text) else len(text)

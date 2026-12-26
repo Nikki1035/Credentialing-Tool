@@ -218,7 +218,7 @@ FIELD_PATTERNS: dict[str, list[str]] = {
         r"\bClinic\s+Name" + _OPT,
     ],
     "group_corporate_name": [
-        r"\bGroup\s*/\s*Corporate\s+Name(?:\s+As\s+It\s+Appears\s+On\s+(?:IRS\s+)?W-?9)?(?:\s*,?\s*If\s+Different\s+From\s+Above)?(?:\s*\(\s*Do\s+Not\s+Abbreviate\s*\))?\s*[:#]?",
+        r"\bGroup\s*/?\s*Corporate\s+Name(?:\s+As\s+It\s+Appears\s+On\s+(?:IRS\s+)?W-?9)?(?:\s*,?\s*If\s+Different\s+From\s+Above)?(?:\s*\(\s*Do\s+Not\s+Abbreviate\s*\))?\s*[:#]?",
         r"\bGroup\s*/\s*Corporate\s+Name\s+As\s+It\s+Appears\s+On\s+W-?9[^:]{0,45}",
         r"\bName\s+to\s+which\s+Employer\s+Identification\s+Number[^:]{0,100}",
         r"\bName\s+to\s+which\s+Employer\s+Identification\s+Number\s*\(EIN\)\s+is\s+registered(?:\s+with\s+the\s+IRS)?(?:\s*\([^)]{0,90}\))?\s*[:#]?",
@@ -408,6 +408,10 @@ FIELD_PATTERNS: dict[str, list[str]] = {
         r"\bSite\s*-?\s*Specific\s+Medicaid(?:\s+Number)?" + _OPT,
         r"\bMedicaid\s+Number\s+at\s+Site" + _OPT,
     ],
+    "accepting_new_patients": [
+        r"\b(?:currently\s+)?(?:accepting|accept)\s+(?:new\s+)?patients\b",
+        r"\bAccepting\s+Patients\b",
+    ],
     "handicap_accessible": [
         r"\bHandicap(?:ped)?\s+Access(?:ible)?" + _OPT,
         r"\bWheelchair\s+Accessible" + _OPT,
@@ -507,6 +511,9 @@ FIELD_PATTERNS: dict[str, list[str]] = {
     "billing_phone": [
         r"\bTelephone\s+Number\s*,?\s*if\s+Different\s+from\s+(?:Primary\s+)?Site" + _OPT,
         r"\bBilling\s+Phone" + _OPT,
+    ],
+    "billing_fax": [
+        r"\bBilling\s+Fax(?:\s+(?:Number|No\.?|#))?" + _OPT,
     ],
     "billing_contact": [
         r"\bBilling\s+Representative" + _OPT,

@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import asdict, dataclass
-from typing import Iterable
+from typing import Iterable, Optional
 
 from .labels import FIELD_PATTERNS, boundary_regex, field_regex
 from .models import Document, Line, PageData, Token
@@ -27,6 +27,7 @@ from .normalize import (
     clean_value,
     digits_only,
     extract_all_npis,
+    extract_comb_date,
     extract_date,
     extract_email,
     extract_npi_any,
@@ -183,11 +184,16 @@ def _is_chrome_caption(text: str) -> bool:
     has_digit = bool(re.search(r"\d", s))
     toks = [t for t in re.split(r"[\s,;/]+", s) if t.strip(".,:;")]
     # Option list: many short tokens that are caption words / all-caps.
+    # Credential tokens (MD, DO, DNP, PMHNP-BC, …) do NOT count — a name like
+    # "Jessica L. Tran, DNP, PMHNP-BC" is not an option list.
     if len(toks) >= 3 and not has_digit:
-        cap_hits = sum(
-            1 for t in toks
-            if t.strip(".,:;").lower() in _CAPTION_WORDS or t.strip(".,:;").isupper()
-        )
+        cap_hits = 0
+        for t in toks:
+            tt = t.strip(".,:;")
+            if tt.lower() in _CAPTION_WORDS:
+                cap_hits += 1
+            elif tt.isupper() and _norm_cred_token(tt) not in _NAME_CREDS:
+                cap_hits += 1
         if cap_hits >= max(2, math.ceil(len(toks) * 0.6)):
             return True
     # ALL-CAPS multi-word phrase carrying caption vocabulary.
@@ -290,7 +296,28 @@ def _clean_city_county(raw: str) -> str:
         return ""
     if s.lower() in _CAPTION_WORDS:
         return ""
+    # Role / form-vocabulary words are never place names — catches caption and
+    # signature-block bleed ("Administrator Sarah Bennett", "Restrictions").
+    if re.search(r"\b(?:administrator|manager|management|office|director|coordinator|"
+                 r"nurse|staff|contact|restrictions?|medical|graduate|certificate|"
+                 r"commission|specialty|education|experience|history|hours|"
+                 r"patient|patients|languages?|written|spoken|hospital|university|"
+                 r"college|school)\b", s, re.I):
+        return ""
     return s
+
+
+_PLACEHOLDER_RE = re.compile(
+    r"^(n\s*/\s*a|na|none|null|not\s+applicable|same(\s+as\s+\w*){0,3}|no)\b",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_TAIL_RE = re.compile(r"\b(n\s*/\s*a|na|none|null)\s*$", re.IGNORECASE)
+
+
+def _is_placeholder(s: str) -> bool:
+    """True for 'N/A', 'None - no additional site', 'Same as above', …"""
+    t = s.strip()
+    return bool(_PLACEHOLDER_RE.match(t) or _PLACEHOLDER_TAIL_RE.search(t))
 
 
 def _clean_street(raw: str) -> str:
@@ -298,6 +325,8 @@ def _clean_street(raw: str) -> str:
     if not s or len(s) < 4 or len(s) > 170:
         return ""
     if _has_boilerplate(s):
+        return ""
+    if _is_placeholder(s):
         return ""
     if not re.search(r"[A-Za-z]{2,}", s):
         return ""
@@ -308,6 +337,11 @@ def _clean_street(raw: str) -> str:
     if re.search(r"\b(?:yes|no)\b.{0,3}\b(?:yes|no)\b", s, re.I):
         return ""
     if _looks_like_caption(s) and not re.search(r"\d", s):
+        return ""
+    # Office-hours bleed ("8AM-5PM 8AM-5PM Closed Closed") is not an address.
+    _time_toks = re.findall(r"\b\d{1,2}\s*(?:AM|PM)\b|\b\d{1,2}[:.]\d{2}\s*(?:AM|PM)?\b|\b(?:AM|PM|Closed|Open)\b", s, re.I)
+    _alpha_toks = [w for w in re.findall(r"[A-Za-z]{2,}", s) if w.lower() not in {"am", "pm", "closed", "open", "mon", "tue", "wed", "thu", "fri", "sat", "sun"}]
+    if len(_time_toks) >= 2 and len(_alpha_toks) <= 2:
         return ""
     has_digit = bool(re.search(r"\d", s))
     has_street_word = bool(_STREET_WORDS.search(s))
@@ -321,6 +355,8 @@ def _clean_plain_text(raw: str, *, max_len: int = 140, trust: bool = False) -> s
     if not s or len(s) < 2 or len(s) > max_len:
         return ""
     if ":" in s or "?" in s:
+        return ""
+    if _is_placeholder(s):
         return ""
     # Widget-sourced values are authoritative entered data; do not caption-
     # reject them (a practice named "… Primary Clinic" is legitimate).
@@ -355,6 +391,106 @@ def _looks_like_name_code(s: str) -> bool:
     if len(toks) < 2:
         return False
     return all(re.fullmatch(r"[A-Z]{2,6}", t) for t in toks)
+
+
+# Credential tokens recognised inside combined practitioner-name lines.
+_NAME_CREDS = {
+    "MD", "DO", "DPM", "DC", "DDS", "DMD", "PHD", "PSYD", "EDD", "DNP", "DSC",
+    "MSW", "LCSW", "LMSW", "LICSW", "MFT", "LMFT", "LPC", "LPCC", "MS", "MED",
+    "MSC", "MPH", "MBA", "MPA", "MHA", "RN", "BSN", "MSN", "APRN", "NP", "FNP",
+    "AGNP", "PMHNP", "CNS", "CRNA", "CNM", "PA", "PAC", "OD", "AUD", "DVM",
+    "PHARMD", "RPH", "JD", "FACC", "FAAP", "FACP", "ABFM", "ABPS", "ANCC",
+    # hyphenated / compound forms as normalised by _norm_cred_token
+    "PMHNPBC", "FNPBC", "MDPHD", "DPMDC", "BCBA", "RNFA", "CNP", "FNP-C",
+}
+
+
+def _norm_cred_token(tok: str) -> str:
+    return re.sub(r"[^A-Z]", "", tok.upper())
+
+
+def _is_cred_segment(seg: str) -> bool:
+    toks = [t for t in re.split(r"[\s,;./]+", seg) if t]
+    if not toks:
+        return False
+    return all(_norm_cred_token(t) in _NAME_CREDS for t in toks)
+
+
+def parse_combined_name(raw: str) -> dict:
+    """Parse a combined practitioner-name line into its parts.
+
+    Handles the layouts seen across the credentialing forms:
+      ``Maya R. Ellison, MD``        (First MI Last, Credential)
+      ``Ellison, Maya R - MD``       (Last, First MI - Credential)
+      ``Ellison, Maya R, MD``        (Last, First MI, Credential)
+      ``Jessica L. Tran, DNP, PMHNP-BC``
+    Returns ``{firstName, middleName, lastName, credentials, fullName}`` with
+    empty strings when the value does not look like a person name.
+    """
+    out = {"firstName": "", "middleName": "", "lastName": "",
+           "credentials": "", "fullName": "", "reliable": False}
+    text = clean_value(raw, 140)
+    if not text or re.search(r"\d{3,}", text) or "@" in text:
+        return out
+    segs = [s.strip(" .;-") for s in re.split(r",|\s+[-–—]\s+", text)]
+    segs = [s for s in segs if s]
+    if not segs:
+        return out
+    creds: list[str] = []
+    while len(segs) > 1 and _is_cred_segment(segs[-1]):
+        creds = [t for t in re.split(r"[\s,;./]+", segs.pop()) if t] + creds
+    if not segs:
+        return out
+    # Drop placeholder tokens (maiden-name "None", etc.).
+    segs = [s for s in segs if s.strip(".,").lower() not in {"none", "n/a", "na", "null"}]
+    if not segs:
+        return out
+    name_toks: list[str] = []
+    for s in segs:
+        name_toks.extend(t for t in s.split() if t)
+    # Reject heading/junk fragments ("Health Care ... Form", stopword runs).
+    for t in name_toks:
+        tl = t.strip(".,;:").lower()
+        if tl in _HEADING_WORDS or tl in _NAME_STOPWORDS:
+            return out
+    if not all(re.fullmatch(r"[A-Za-z][A-Za-z.'’\-]*,?", t) for t in name_toks):
+        return out
+    # Trailing generational suffix.
+    suffix = ""
+    if name_toks and name_toks[-1].strip(",").upper().strip(".") in {"JR", "SR", "II", "III", "IV", "V"}:
+        suffix = name_toks.pop().strip(",").upper()
+
+    first = middle = last = ""
+    if len(segs) >= 2 and len(segs[0].split()) == 1:
+        # "Ellison | Maya R" -> Last, First [MI]
+        last = segs[0]
+        rest = segs[1].split()
+        first = rest[0] if rest else ""
+        middle = " ".join(rest[1:]) if len(rest) > 1 else ""
+    else:
+        # "Maya R. Ellison" / "Maya R. Ellison Extra" -> First [MI...] Last
+        toks = name_toks
+        if len(toks) == 1:
+            last = toks[0]
+        elif len(toks) == 2:
+            first, last = toks[0], toks[1]
+        else:
+            first, last = toks[0], toks[-1]
+            middle = " ".join(toks[1:-1])
+    if not (first or last):
+        return out
+    out.update({
+        "firstName": first.strip(",."),
+        "middleName": middle.strip(",."),
+        "lastName": last.strip(",."),
+        "credentials": ", ".join(creds),
+        "fullName": " ".join(p for p in (first, middle, last, suffix) if p),
+        # A bare "Last First Middle" run (NC/TX/OK value rows) is order-
+        # ambiguous; only comma-structured or credentialled lines are trusted
+        # as identity signals.
+        "reliable": bool(creds) or "," in text,
+    })
+    return out
 
 
 # Function words that never form part of a person name.  A "name" value that
@@ -408,6 +544,9 @@ def _clean_specialty(raw: str) -> str:
     if re.search(r"\b(?:section|continued|page|personal|information|location|boards?|"
                  r"certified|certification|expiration|date|number|subspecialty|"
                  r"specify|describe|check|listed)\b", s, re.I):
+        return ""
+    if re.search(r"\b(?:code|pages?|lists?|population|treat|internship|residency|"
+                 r"fellowship|other|applicable)\b", s, re.I):
         return ""
     if s.lower() in {"section", "continued", "section k", "section h", "section i"}:
         return ""
@@ -506,16 +645,20 @@ def normalize_field_value(field: str, raw: object, label_text: str = "",
 
     if field in {"license_issue_date", "license_expiration_date",
                  "dea_issue_date", "dea_expiration_date"}:
-        return extract_date(text)
+        return extract_date(text) or extract_comb_date(text)
 
     if field == "ssn":
         m = re.search(r"\b(\d{3})[\s\-]?(\d{2})[\s\-]?(\d{3,4})\b", text)
         if m:
             return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+        # Comb/spaced digits: "9 2 1 - 6 4 - 8 6 1 3" -> 921-64-8613
+        d = digits_only(text)
+        if re.fullmatch(r"[\d\s\-]+", text) and len(d) == 9:
+            return f"{d[:3]}-{d[3:5]}-{d[5:]}"
         return ""
 
     if field == "dob":
-        return extract_date(text)
+        return extract_date(text) or extract_comb_date(text)
 
     if field == "degree":
         return _clean_degree(text)
@@ -597,6 +740,10 @@ def normalize_field_value(field: str, raw: object, label_text: str = "",
         if field in {"practice_name", "group_corporate_name"} and re.search(
                 r"\b(?:email|phone|fax|tax id|npi|address|suite|city|state|zip)\b", low):
             return ""
+        if field == "board_name" and re.search(
+                r"\b(?:exam|exams|applicable|certification\s+of|code\s+lists?|"
+                r"initial|recert|date\s+of|specialty\s+boards?)\b", low):
+            return ""
         return s
 
     if field == "street_number":
@@ -633,11 +780,37 @@ def _clean_yes_no(raw: str) -> str:
     return ""
 
 
+_MARK_OPTIONS_RE = re.compile(r"[\s,;•·]+")
+_MARK_CHARS = {"X", "✓", "✔", "☒", "■", "◼", "●", "☑"}
+
+
+def _marked_option(raw: str, options: tuple[str, ...]) -> str:
+    """Return the option immediately preceded by a selection mark.
+
+    Flattened CAQH/KY forms render a checked box as an X/✓ glyph placed just
+    before the option label, e.g. ``GENDER* MALE X FEMALE`` -> Female.
+    """
+    toks = [t for t in _MARK_OPTIONS_RE.split(raw.upper()) if t.strip(".·•")]
+    for i, t in enumerate(toks):
+        tt = t.strip(".·•")
+        if tt in _MARK_CHARS or tt == "X":
+            for t2 in toks[i + 1:]:
+                t2c = t2.strip(".·•,")
+                for opt in options:
+                    if t2c == opt or t2c.startswith(opt):
+                        return opt
+    return ""
+
+
 def _clean_gender(raw: str) -> str:
     """Accept only unambiguous Male/Female values from a Gender/Sex label."""
     s = _strip_edges(clean_value(raw, 60))
     if not s:
         return ""
+    # Checked-box marker: "MALE X FEMALE" -> Female (mark precedes the option).
+    marked = _marked_option(s, ("MALE", "FEMALE"))
+    if marked:
+        return marked.title()
     low = s.lower()
     female = bool(re.search(r"\bfemale\b|\bf\b(?![a-z])", low))
     male = bool(re.search(r"\bmale\b|\bm\b(?![a-z])", low))
@@ -648,7 +821,7 @@ def _clean_gender(raw: str) -> str:
     if female and male:
         # Both options printed on the same row — ambiguous, skip.
         return ""
-    if re.search(r"\bnon[\s\-]?binary\b|\bother\b", low):
+    if re.search(r"\bnon[\s\-]?binary\b", low):
         return "Other"
     return ""
 
@@ -657,6 +830,10 @@ def _clean_degree(raw: str) -> str:
     """Accept only plausible credential tokens (MD, DO, PhD, ...)."""
     from .normalize import is_credential, normalize_credential
 
+    # Printed option lists "(MD, DO, DDS, ...)" are form chrome, not answers.
+    # Check the RAW text: clean_value() strips parentheses at the edges.
+    if "(" in str(raw) or ")" in str(raw):
+        return ""
     s = clean_value(raw, 80)
     if not s:
         return ""
@@ -690,6 +867,10 @@ def _clean_degree(raw: str) -> str:
     for c in creds:
         if c and c.upper() not in [u.upper() for u in uniq]:
             uniq.append(c)
+    # A printed option list ("MD, DO, DC, MSW" / "MD/DO/DC/PhD/MSW/...") is
+    # form chrome, not an entered degree; real answers are 1-2 credentials.
+    if len(uniq) >= 3:
+        return ""
     return ", ".join(uniq)
 
 
@@ -863,13 +1044,18 @@ def _tokens_for_column(tokens: list[Token], col_x0: float, col_x1: float) -> lis
     return selected
 
 
-def _assemble_column_value(tokens: list[Token]) -> tuple[str, list[Token]]:
+def _assemble_column_value(tokens: list[Token], field: str = "") -> tuple[str, list[Token]]:
     if not tokens:
         return "", []
     widget_toks = [t for t in tokens if t.source == "widget"]
     if widget_toks:
         chosen = sorted(widget_toks, key=lambda t: t.x0)
         return " ".join(t.text for t in chosen), chosen
+
+    # A lone initial/suffix token ("R" under a "(MI)" caption) is a value.
+    if len(tokens) == 1 and field in {"middle_name", "suffix"} \
+            and re.fullmatch(r"[A-Za-z]", tokens[0].text):
+        return tokens[0].text, tokens
 
     # Prefer multi-character tokens; drop isolated comb letters if any
     # multi-character token exists.
@@ -878,8 +1064,9 @@ def _assemble_column_value(tokens: list[Token]) -> tuple[str, list[Token]]:
     if multi:
         chosen = sorted(multi, key=lambda t: t.x0)
         return " ".join(t.text for t in chosen), chosen
-    # All single characters: treat as comb letters only when mostly alphabetic.
-    if len(singles) >= 2 and all(re.fullmatch(r"[A-Za-z0-9]", t.text) for t in singles):
+    # All single characters: treat as comb letters/digits (e.g. CAQH comb rows
+    # "E l l i s o n" or spaced SSNs "9 2 1 - 6 4 - 8 6 1 3").
+    if len(singles) >= 2 and all(re.fullmatch(r"[A-Za-z0-9\-]", t.text) for t in singles):
         same_source = len({t.source for t in singles}) == 1
         if same_source:
             chosen = sorted(singles, key=lambda t: t.x0)
@@ -887,19 +1074,55 @@ def _assemble_column_value(tokens: list[Token]) -> tuple[str, list[Token]]:
     return "", []
 
 
+# Fields whose multi-hit rows are column captions, never values.  Rows with
+# two or more of these hits are skipped when scanning above/below candidates
+# so a "Last First MI" caption block cannot be read as a value of a nearby
+# "City County State Zip" caption.
+_CAPTION_ROW_FIELDS = {
+    "last_name", "first_name", "middle_name", "suffix",
+    "city", "county", "state", "zip", "degree",
+}
+
+_INLINE_ADDRESS_RE = re.compile(
+    r"^([A-Za-z][A-Za-z .'\-]{1,40}),?\s+([A-Z]{2})\.?\s+(\d{5})(?:\s*\(([A-Za-z][A-Za-z .\-]{1,30})\))?\s*$"
+)
+
+
+def _caption_rows(doc: Document) -> set[tuple[int, int]]:
+    """(page, line_number) keys of rows carrying 2+ column-caption hits."""
+    out: set[tuple[int, int]] = set()
+    for page in doc.pages:
+        for line in page.lines:
+            _text, _spans, hits = find_labels(line)
+            n = sum(1 for h in hits if h.field in _CAPTION_ROW_FIELDS)
+            if n >= 2:
+                out.add((page.number, line.number))
+    return out
+
+
 def _column_candidates(hit: _LabelHit, lines: list[Line], col_x0: float, col_x1: float,
-                       above: bool, window: float = 60.0) -> list[tuple[float, str, list[Token]]]:
+                       above: bool, window: float = 60.0,
+                       next_x0: Optional[float] = None,
+                       caption_rows: Optional[set] = None) -> list[tuple[float, str, list[Token]]]:
     """Find positioned tokens in the same column directly above/below a label.
 
     Token-level vertical tests (rather than whole-line y0/y1) matter because
     noisy OCR lines can merge two visual rows; a widget token sitting cleanly
     15pt above a caption is still valid even if an instruction word on its
     visual line extends below it.
+
+    ``next_x0`` is the x-start of the following caption on the same row (if
+    any).  Tokens physically closer to the next caption column are dropped so
+    adjacent columns ("Last | First | MI" with values "Ellison Maya Renee")
+    cannot bleed into each other.
     """
     found: list[tuple[float, str, list[Token]]] = []
     seen: set[str] = set()
     edge = hit.y0 if above else hit.y1
     for other in lines:
+        # Caption rows (2+ column captions) are not value sources.
+        if caption_rows and (other.page, other.number) in caption_rows:
+            continue
         eligible: list[Token] = []
         for tok in other.tokens:
             if above:
@@ -911,7 +1134,17 @@ def _column_candidates(hit: _LabelHit, lines: list[Line], col_x0: float, col_x1:
         if not eligible:
             continue
         col_tokens = _tokens_for_column(eligible, col_x0, col_x1)
-        raw_val, chosen = _assemble_column_value(col_tokens)
+        if next_x0 is not None and col_tokens:
+            # Drop words that sit closer to the NEXT caption column (bleed).
+            # Comb letters (single characters) are exempt: a comb value such as
+            # "1 2 0 0" spans toward the next caption but belongs to this one.
+            ref = hit.x0
+            col_tokens = [t for t in col_tokens
+                          if len(t.text) == 1
+                          or abs(t.x0 - ref) <= abs(next_x0 - t.x0)]
+        if not col_tokens:
+            continue
+        raw_val, chosen = _assemble_column_value(col_tokens, hit.field)
         if not chosen or not raw_val.strip():
             continue
         key = raw_val.strip().lower()
@@ -1100,6 +1333,7 @@ def extract_observations(doc: Document, trust_hints: str = "person") -> list[Obs
     """
     observations: list[Observation] = []
     boundary_rx = boundary_regex()
+    cap_rows = _caption_rows(doc)
 
     for page in doc.pages:
         lines = page.lines
@@ -1162,9 +1396,11 @@ def extract_observations(doc: Document, trust_hints: str = "person") -> list[Obs
                 if col_x1 <= col_x0 + 8.0:
                     col_x1 = min(page.width - 12.0, col_x0 + 180.0)
 
+                next_x0 = hits[hi + 1].x0 if hi + 1 < len(hits) else None
                 for above in (True, False):
                     method = "above" if above else "below"
-                    neighbors = _column_candidates(hit, lines, col_x0, col_x1, above=above)
+                    neighbors = _column_candidates(hit, lines, col_x0, col_x1, above=above,
+                                                  next_x0=next_x0, caption_rows=cap_rows)
                     for rank, (gap, raw_val, chosen) in enumerate(neighbors):
                         src = _dominant_source(chosen)
                         avg_conf = sum(t.conf for t in chosen) / len(chosen)
@@ -1178,10 +1414,108 @@ def extract_observations(doc: Document, trust_hints: str = "person") -> list[Obs
                                                 label_text, src, bbox, conf, li)
                         if obs:
                             observations.append(obs)
-                        # One widget candidate is enough; farther rows belong
-                        # to another record/section.
-                        if src == "widget" or rank >= 1:
+                        # The NEAREST valid candidate is the caption's value;
+                        # farther rows belong to a neighbouring field/section
+                        # (CAQH comb rows shift one row and would otherwise
+                        # duplicate values across captions).  Skip rejected
+                        # candidates and try at most 3 rows.
+                        if obs is not None or src == "widget" or rank >= 2:
                             break
+
+    # ---------------- inline "City, ST ZIP (County)" address rows ----------
+    # Flattened forms sometimes type the city/state/zip run left-aligned in
+    # one string instead of under each caption (IL Appendix A Section K).
+    for page in doc.pages:
+        for li, line in enumerate(page.lines):
+            if not line.tokens:
+                continue
+            joined = " ".join(t.text for t in sorted(line.tokens, key=lambda t: t.x0))
+            m = _INLINE_ADDRESS_RE.match(joined.strip())
+            if not m or m.group(2) not in US_STATES:
+                continue
+            src = _dominant_source(line.tokens)
+            conf = _source_base(src, 100.0 if src != "text" else 92.0, "same_line")
+            bbox = (min(t.x0 for t in line.tokens), line.y0,
+                    max(t.x1 for t in line.tokens), line.y1)
+            for field, val in (("city", m.group(1)), ("state", m.group(2)),
+                               ("zip", m.group(3)), ("county", m.group(4) or "")):
+                if not val:
+                    continue
+                obs = _make_observation(field, val, page.number, "same_line",
+                                        "inline address", src, bbox, conf, li)
+                if obs:
+                    observations.append(obs)
+
+    # ---------------- ordered name-row fallback ----------------
+    # When a caption row carries 2+ name-column captions ("(Last) (First)
+    # (MI)") and the value row below is left-aligned (NJ MC-5 types
+    # "Ellison Maya R" starting at the row margin), assign the leading
+    # name-like tokens to the captions in order.  Only fires for name fields
+    # that produced no observation anywhere in the document.
+    existing_fields = {o.field for o in observations}
+    missing_names = [f for f in ("last_name", "first_name", "middle_name", "suffix")
+                     if f not in existing_fields]
+    if missing_names:
+        _ROW_SKIP = {w.lower() for w in ("last", "first", "middle", "mi", "name",
+                                         "suffix", "jr", "sr", "ii", "iii", "iv",
+                                         "etc", "maiden", "none", "n/a", "na")}
+        _ROW_SKIP |= _NAME_STOPWORDS
+        for page in doc.pages:
+            for li, line in enumerate(page.lines):
+                _text, _spans, hits = find_labels(line)
+                col_hits = sorted((h for h in hits if h.field in
+                                   ("last_name", "first_name", "middle_name", "suffix")),
+                                  key=lambda h: h.x0)
+                if len(col_hits) < 2:
+                    continue
+                # Nearest value row just above OR below the caption row.
+                value_line = None
+                best_dy = 25
+                for other in page.lines:
+                    dy = other.y0 - line.y0
+                    if 0 < abs(dy) < best_dy and abs(dy) < 25:
+                        value_line = other
+                        best_dy = abs(dy)
+                if value_line is None:
+                    continue
+                # If the row carries a "Label:" prefix (e.g. "1. Name of
+                # Applicant: Ellison Maya Renee None"), only the text after
+                # the last colon is the value.  Rows without a colon must not
+                # be instruction prose.
+                toks_sorted = sorted(value_line.tokens, key=lambda t: t.x0)
+                colon_x1 = -1.0
+                for tok in toks_sorted:
+                    if tok.text.rstrip().endswith(":"):
+                        colon_x1 = tok.x1
+                if colon_x1 < 0 and _has_boilerplate(value_line.text):
+                    continue
+                vals: list[Token] = []
+                for tok in toks_sorted:
+                    if colon_x1 >= 0 and tok.x0 < colon_x1:
+                        continue
+                    if not re.fullmatch(r"[A-Za-z][A-Za-z.'’\-]*\.?", tok.text) or len(tok.text) > 20:
+                        continue
+                    # Names are capitalised; lowercase prose words are not.
+                    if not tok.text[0].isupper():
+                        continue
+                    if tok.text.strip(".,:").lower() in _ROW_SKIP:
+                        continue
+                    vals.append(tok)
+                if len(vals) < len(col_hits):
+                    continue
+                for hit, tok in zip(col_hits, vals):
+                    if hit.field not in missing_names:
+                        continue
+                    obs = _make_observation(hit.field, tok.text, page.number, "below",
+                                            hit.text, _dominant_source([tok]),
+                                            (tok.x0, tok.y0, tok.x1, tok.y1), 0.82, li)
+                    if obs:
+                        observations.append(obs)
+                        missing_names.remove(hit.field)
+                if not missing_names:
+                    break
+            if not missing_names:
+                break
 
     # AcroForm field-name hints (dedupe exact duplicates later for efficiency).
     hint_obs = _hint_observations(doc, trust_hints)

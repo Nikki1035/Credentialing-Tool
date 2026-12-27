@@ -215,11 +215,148 @@ def _flatten(d, prefix="", out=None):
     return out
 
 
+# ---------------------------------------------------------------------------
+# "Provider Info" sheet: organized, readable provider credentials/contact.
+# Sections list (field key, human label); empty fields are skipped so the
+# sheet only shows what was actually extracted.  Location address fields are
+# intentionally absent — those live on the Locations sheet.
+# ---------------------------------------------------------------------------
+_PROVIDER_INFO_SECTIONS = [
+    ("Identity", [
+        ("provider_name", "Provider Name"),
+        ("first_name", "First Name"),
+        ("last_name", "Last Name"),
+        ("middle_name", "Middle Name"),
+        ("degree", "Degree"),
+        ("suffix", "Suffix"),
+        ("dob", "Date of Birth"),
+        ("ssn", "SSN"),
+        ("gender", "Gender"),
+        ("aka", "AKA"),
+        ("alias_name", "Alias Name"),
+        ("other_first_name", "Other First Name"),
+        ("other_middle_name", "Other Middle Name"),
+        ("other_last_name", "Other Last Name"),
+    ]),
+    ("License", [
+        ("license_number", "License Number"),
+        ("license_state", "License State"),
+        ("license_expiration_date", "License Expiration"),
+    ]),
+    ("DEA", [
+        ("dea_number", "DEA Number"),
+    ]),
+    ("NPIs", [
+        ("individual_npi", "Individual NPI"),
+        ("group_npi", "Group NPI"),
+    ]),
+    ("Specialty / Board", [
+        ("primary_specialty", "Primary Specialty"),
+        ("secondary_specialty", "Secondary Specialty"),
+        ("specialty", "Specialty"),
+        ("taxonomy", "Taxonomy Code"),
+        ("board_name", "Board Name"),
+        ("board_expiration_date", "Board Expiration"),
+    ]),
+    ("Practice", [
+        ("practice_name", "Practice Name"),
+        ("group_corporate_name", "Group / Corporate Name"),
+        ("group_name_tax", "Group Name (Tax)"),
+    ]),
+    ("Identifiers", [
+        ("tax_id", "Tax ID"),
+        ("caqh_id", "CAQH ID"),
+    ]),
+    ("Contact", [
+        ("phone", "Phone"),
+        ("fax", "Fax"),
+        ("email", "Email"),
+        ("office_manager", "Office Manager"),
+        ("billing_contact", "Billing Contact"),
+        ("accepting_new_patients", "Accepting New Patients"),
+    ]),
+    ("Accessibility", [
+        ("handicap_accessible", "Handicap Accessible"),
+        ("accessibility_features", "Accessibility Features"),
+        ("parking_accessible", "Parking Accessible"),
+        ("entrance_accessible", "Entrance Accessible"),
+        ("restroom_accessible", "Restroom Accessible"),
+        ("exam_room_accessible", "Exam Room Accessible"),
+        ("elevator_accessible", "Elevator Accessible"),
+        ("ramp_accessible", "Ramp Accessible"),
+    ]),
+    ("Telemedicine", [
+        ("telemedicine", "Telemedicine"),
+        ("teledentistry", "Teledentistry"),
+    ]),
+    ("Billing", [
+        ("billing_address", "Billing Address"),
+        ("billing_address_line2", "Billing Address Line 2"),
+        ("billing_city", "Billing City"),
+        ("billing_state", "Billing State"),
+        ("billing_zip", "Billing ZIP"),
+        ("billing_country", "Billing Country"),
+        ("billing_phone", "Billing Phone"),
+        ("billing_fax", "Billing Fax"),
+        ("billing_email", "Billing Email"),
+        ("billing_contact_title", "Billing Contact Title"),
+        ("w9_billing_address", "W9 Billing Address"),
+        ("w9_name", "W9 Name"),
+    ]),
+]
+
+
+def _write_provider_info(ws, payloads) -> None:
+    """Write the organized 'Provider Info' sheet (one block per provider)."""
+    from openpyxl.styles import Font, Alignment
+    sec_font = Font(bold=True, size=12)
+    prov_font = Font(bold=True, size=14)
+    wrap = Alignment(vertical="top", wrap_text=True)
+    multi = len(payloads) > 1
+    row = 1
+    for pl in payloads:
+        prov = pl.get("provider") or {}
+        if multi:
+            name = prov.get("provider_name") or pl.get("fileName") or "Provider"
+            ws.cell(row=row, column=1, value=f"Provider: {name}").font = prov_font
+            row += 1
+        wrote_any = False
+        for sec_title, fields in _PROVIDER_INFO_SECTIONS:
+            entries = []
+            for key, label in fields:
+                val = prov.get(key)
+                if val is None or val == "" or val == [] or val == {}:
+                    continue
+                if isinstance(val, (list, tuple)):
+                    val = ", ".join(str(x) for x in val if x not in (None, ""))
+                val = str(val).strip()
+                if not val:
+                    continue
+                entries.append((label, val))
+            if not entries:
+                continue
+            ws.cell(row=row, column=1, value=sec_title).font = sec_font
+            row += 1
+            for label, val in entries:
+                ws.cell(row=row, column=1, value=label)
+                c = ws.cell(row=row, column=2, value=val)
+                c.alignment = wrap
+                row += 1
+            row += 1  # spacer between sections
+            wrote_any = True
+        if not wrote_any:
+            ws.cell(row=row, column=1, value="(no provider info)")
+            row += 1
+    ws.column_dimensions["A"].width = 30
+    ws.column_dimensions["B"].width = 64
+
+
 @app.post("/api/export-excel")
 def api_export_excel():
     """Accept a JSON extraction result and return it as .xlsx.
 
-    Sheets: Provider (field/value), Locations (one row per location).
+    Sheets: Raw Data (full field/value dump), Provider Info (organized
+    credential/contact sections), Locations (one row per location).
     """
     try:
         from io import BytesIO
@@ -238,9 +375,9 @@ def api_export_excel():
     provider = payloads[0].get("provider") or {}
 
     wb = Workbook()
-    # --- Sheet 1: Provider ---
+    # --- Sheet 1: Raw Data (full flattened field/value dump + metadata) ---
     ws = wb.active
-    ws.title = "Provider"
+    ws.title = "Raw Data"
     if len(payloads) == 1:
         ws.append(["Field", "Value"])
         for c in ws[1]:
@@ -274,7 +411,11 @@ def api_export_excel():
         for c in row:
             c.alignment = Alignment(vertical="top", wrap_text=True)
 
-    # --- Sheet 2: Locations (old export columns first, then extra real fields) ---
+    # --- Sheet 2: Provider Info (organized credential/contact sections) ---
+    ws_info = wb.create_sheet("Provider Info")
+    _write_provider_info(ws_info, payloads)
+
+    # --- Sheet 3: Locations (old export columns first, then extra real fields) ---
     ws2 = wb.create_sheet("Locations")
     headers = ["First Name", "Last Name", "AKA", "NPI", "Tax ID", "Address",
                "City", "State", "Zip", "Phone", "Fax", "Office Hours",

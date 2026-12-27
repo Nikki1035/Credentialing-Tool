@@ -442,8 +442,10 @@ _LOC_FIELDS = {
 _HEADING_ANCHORS: List[Tuple[re.Pattern, str, Optional[int], bool]] = [
     # CAQH / KAPER Section 4 primary (NOT the "- Page N of 5" supplemental bundles).
     (re.compile(r"\bsection\s+4\s+practice\s+location\s+information\b(?!\s*[-\u2013]\s*page)", re.I), "primary", None, False),
-    (re.compile(r"\bsection\s+[kmi]\b.*\bprimary\s+site\b", re.I), "primary", None, False),
-    (re.compile(r"\bsection\s+[kmi]\b.*\badditional\s+site\b", re.I), "additional", None, False),
+    # "SECTION <letter> … primary/additional site" — KAPER uses K/M/I, the IL
+    # Appendix uses H (primary) / I (additional); accept any single letter.
+    (re.compile(r"\bsection\s+[a-z]\b.*\bprimary\s+site\b", re.I), "primary", None, False),
+    (re.compile(r"\bsection\s+[a-z]\b.*\badditional\s+site\b", re.I), "additional", None, False),
     (re.compile(r"\bprimary\s+practice\s+location\b", re.I), "primary", None, False),
     (re.compile(r"\bprimary\s+practice\b(?!s)", re.I), "primary", None, False),
     (re.compile(r"\b(?:second|2nd)\s+practice\s+location\b", re.I), "secondary", None, False),
@@ -838,13 +840,44 @@ def _fold_street_number(loc: Dict[str, Any]) -> None:
         loc["street"] = f"{num} {loc['street']}"
 
 
-def _pick_in_segment(cands: List[Observation]) -> Optional[Observation]:
+def _pick_in_segment(cands: List[Observation],
+                     field: str = "",
+                     is_fallback: bool = False) -> Optional[Observation]:
     """Pick a location value: earliest page in the segment wins, then method
     preference.  Location data follows its anchor heading, so a later section
     with inline values (work-history "ADDRESS" rows) must not override the
-    location block that opened the segment."""
+    location block that opened the segment.
+
+    A house-numbered street always beats a prose fragment ("Medical Building"
+    or "Industry standards for employment gaps…" bled from a hospital name or
+    an FAQ page cannot be the street while "5820 West 112th Street" is a
+    candidate), in every segment.
+
+    In a *real* segment the page order is otherwise trusted as-is: the
+    segmenter already scoped the observations, and the correct value is
+    normally the earliest one (TX/LHL234 keeps its inline "KS" over a later
+    junk caption "IN"; IL-A keeps its inline "Overland Park" over p27's
+    "Days").
+
+    In the unsegmented *fallback* (no address-core segment anywhere, so every
+    observation in the document is pooled) one more filter runs before the
+    ordering, because there is no scope to protect us from cover-page junk:
+    inline-address observations (the fallback parser for flattened "City, ST
+    ZIP" rows) lose to any caption-anchored observation — a form-publisher
+    letterhead ("Oklahoma City, OK 73102", OK/ODH606 p1/p3) must not beat the
+    provider's real captioned address on p4/p5."""
     if not cands:
         return None
+    if field == "street":
+        numbered = [o for o in cands
+                    if re.match(r"\d", (o.value or "").strip())]
+        if numbered:
+            cands = numbered
+    if is_fallback:
+        non_inline = [o for o in cands
+                      if (o.label_text or "") != "inline address"]
+        if non_inline:
+            cands = non_inline
     return min(cands, key=lambda o: (
         o.page, _PICK_METHOD_PREF.get(o.method, 4), -o.confidence, o.y0, o.x0))
 
@@ -860,8 +893,9 @@ def _build_location(key: str, seg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     }
     has_data = False
     confs: List[float] = []
+    is_fallback = bool(seg.get("fallback"))
     for field in _LOCATION_OUT_FIELDS:
-        best = _pick_in_segment(by_field.get(field, []))
+        best = _pick_in_segment(by_field.get(field, []), field, is_fallback)
         if best is not None and best.value:
             loc[field] = best.value
             has_data = True
@@ -987,7 +1021,8 @@ def _extract_universal(doc: Document, observations: List[Observation],
         if by_field:
             seg = {"role": "primary", "number": None,
                    "observations": [o for f in by_field.values() for o in f],
-                   "pages": {o.page for f in by_field.values() for o in f}}
+                   "pages": {o.page for f in by_field.values() for o in f},
+                   "fallback": True}
             loc = _build_location("primary", seg)
             if loc is not None:
                 locations.append(loc)

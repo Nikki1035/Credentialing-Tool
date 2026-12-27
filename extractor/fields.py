@@ -1623,6 +1623,11 @@ def extract_observations(doc: Document, trust_hints: str = "person") -> list[Obs
             text, spans, hits = find_labels(line)
             if not hits:
                 continue
+            if _INLINE_ADDRESS_RE.match(text.strip()):
+                # The inline parser owns this line ("Oklahoma City, OK 73102");
+                # caption hits on it are place-name fragments ("City" inside
+                # "Oklahoma City") and must not anchor observations.
+                continue
             for hi, hit in enumerate(hits):
                 next_start = hits[hi + 1].start if hi + 1 < len(hits) else len(text)
                 field = hit.field

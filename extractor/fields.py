@@ -330,7 +330,9 @@ def _valid_id_text(raw: str, *, max_len: int = 30) -> str:
 def _clean_city_county(raw: str) -> str:
     s = _strip_edges(clean_value(raw, 70))
     s = s.strip(".,;")
-    if not s or len(s) < 2 or len(s) > 50:
+    # No US place name is shorter than 4 characters; a 2-3 char "city" is a
+    # caption-row fragment ("City te Zip Code" typos, "City of" bleed).
+    if not s or len(s) < 4 or len(s) > 50:
         return ""
     if re.search(r"\d", s) or "@" in s or ":" in s:
         return ""
@@ -1257,7 +1259,7 @@ def _tokens_for_column(tokens: list[Token], col_x0: float, col_x1: float) -> lis
         # A wide widget belongs to the column its left edge starts in, or where
         # its centre sits, or (for a full-width name box / left-aligned value
         # row) where it overlaps the column.
-        if tok.x0 >= col_x0 - 4 and tok.x0 < col_x1:
+        if tok.x0 >= col_x0 - 6 and tok.x0 < col_x1:
             selected.append(tok)
         elif tok.x0 < col_x0 and tok.x1 > col_x0 + 2 and cx < col_x1:
             # Overlap-from-the-left: a row label ("Name") bleeding into this
@@ -1389,6 +1391,20 @@ def _column_candidates(hit: _LabelHit, lines: list[Line], col_x0: float, col_x1:
             col_tokens = [t for t in col_tokens
                           if len(t.text) == 1
                           or abs(t.x0 - ref) <= abs(next_x0 - t.x0)]
+        # Recover a token orphaned just left of the column when it is
+        # contiguous with the selected run: value rows sometimes sit left of
+        # their (City) header, so "Overland" ends a few points before "Park"
+        # and would otherwise be dropped ("Park" alone).
+        if col_tokens:
+            first_x0 = min(t.x0 for t in col_tokens)
+            keep = {id(t) for t in col_tokens}
+            for t in eligible:
+                if id(t) not in keep and t.x1 <= first_x0 \
+                        and first_x0 - t.x1 <= 8.0 \
+                        and t.x0 >= col_x0 - 40.0:
+                    col_tokens.append(t)
+                    keep.add(id(t))
+            col_tokens.sort(key=lambda t: t.x0)
         # Mixed-source row: on scanned-and-typed forms the typed value
         # (native text) shares the visual row with OCR'd printed question
         # text ("Patel Is there any other name under which ...").  The
@@ -1699,7 +1715,7 @@ def extract_observations(doc: Document, trust_hints: str = "person") -> list[Obs
                 # ---------------- above / below caption values ----------------
                 # Column runs from the label's left edge to the next label on
                 # the same caption row (or page margin).
-                col_x0 = hit.x0 - 10.0
+                col_x0 = hit.x0 - 12.0
                 if hi + 1 < len(hits):
                     col_x1 = hits[hi + 1].x0 - 3.0
                 else:
@@ -1757,6 +1773,11 @@ def extract_observations(doc: Document, trust_hints: str = "person") -> list[Obs
             for field, val in (("city", m.group(1)), ("state", m.group(2)),
                                ("zip", m.group(3)), ("county", m.group(4) or "")):
                 if not val:
+                    continue
+                # A 3+ word "city" is a city+county run glued together
+                # ("Overland Park Johnson KS 66211") — the caption columns
+                # split those correctly.  Skip the city, keep state/zip.
+                if field == "city" and len(val.split()) >= 3:
                     continue
                 obs = _make_observation(field, val, page.number, "same_line",
                                         "inline address", src, bbox, conf, li)

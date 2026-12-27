@@ -341,7 +341,9 @@ FIELD_PATTERNS: dict[str, list[str]] = {
         r"\bCovering\s+Location\s*#?\s*\d+\s+City" + _OPT,
         r"\bCity\s+of\s+Birth" + _OPT,
         r"\bOffice\s+City" + _OPT,
-        r"\bCity\b(?!\s+(?:Street|St\.?|Road|Rd|Ave|Avenue))" + _OPT,
+        # St\b (not St\.?) — "St.?" swallowed the "St" of "State", killing
+        # every "City State" caption pair.
+        r"\bCity\b(?!\s+(?:Street|St\b|Road|Rd|Ave|Avenue))" + _OPT,
     ],
     "county": [
         r"\bCounty\b" + _OPT,
@@ -350,7 +352,7 @@ FIELD_PATTERNS: dict[str, list[str]] = {
         r"\bState\s*/\s*Country" + _OPT,
         r"\bState\s+of\s+Birth" + _OPT,
         r"\bOffice\s+State" + _OPT,
-        r"\bState\b(?!\s+(?:Street|St\.?|Ave|Avenue|Road|Rd|Blvd|Boulevard|License|Board|Farm|Insurance|Law|ID|Id|Identification))" + _OPT,
+        r"\bState\b(?!\s+(?:Street|St\b|Ave|Avenue|Road|Rd|Blvd|Boulevard|License|Board|Farm|Insurance|Law|ID|Id|Identification))" + _OPT,
     ],
     "country": [
         r"\bCountry\s+of\s+Birth" + _OPT,

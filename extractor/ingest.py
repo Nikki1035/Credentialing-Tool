@@ -374,7 +374,8 @@ def _widget_tokens(widget, page_no: int) -> list[Token]:
     return out
 
 
-def extract_pdf_pages(data: bytes, filename: str) -> Document:
+def extract_pdf_pages(data: bytes, filename: str,
+                      ocr_mode: str = "auto") -> Document:
     if fitz is None:
         raise ExtractionError(
             "PyMuPDF is not installed. Install it locally with 'pip install pymupdf'."
@@ -460,7 +461,18 @@ def extract_pdf_pages(data: bytes, filename: str) -> Document:
             image_cov = _image_coverage(page)
             has_native = native_chars >= 20
             need_ocr = False
-            if widget_values == 0:
+            if ocr_mode == "text":
+                # User-declared text-based document: embedded text layer and
+                # widgets only — no OCR pass (faster, and OCR noise cannot
+                # pollute the clean text).
+                need_ocr = False
+            elif ocr_mode == "handwritten":
+                # User-declared handwritten/scanned document: OCR every page
+                # (plus the coloured-ink pass where applicable), even when a
+                # native text layer is present (scanner OCR of handwriting is
+                # unreliable; the fresh pass is worth it).
+                need_ocr = True
+            elif widget_values == 0:
                 if not has_native and not native_tokens:
                     need_ocr = True
                 elif image_cov >= OCR_IMAGE_COVERAGE_THRESHOLD:

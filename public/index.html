@@ -53,6 +53,16 @@
           <p class="hint">Leave on Auto-detect, or pick a form type if detection is wrong. Reference guides (code lists, bulletins, instructions) are detected but carry no provider data.</p>
         </div>
 
+        <div class="form-type-chooser" id="inputTypeSection">
+          <label for="inputType">Input Type</label>
+          <select id="inputTypeSelect">
+            <option value="auto">Auto (default)</option>
+            <option value="text">Text-based (digital) — skip OCR</option>
+            <option value="handwritten">Handwritten / scanned — force OCR + ink pass</option>
+          </select>
+          <p class="hint">Auto decides per page. Choose Text-based for digital forms (fastest; no OCR noise on clean text). Choose Handwritten for scans — every page goes through OCR and the colored-ink pass, even when a text layer is present.</p>
+        </div>
+
         <div class="api-params" id="apiParamsSection">
           <label for="taxId">Tax ID (optional)</label>
           <input type="text" id="taxIdInput" placeholder="e.g. 74-1234567">

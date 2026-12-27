@@ -538,13 +538,19 @@ def api_extract() -> dict:
         if requested_form_type == "auto":
             requested_form_type = None
         tax_id_query: Optional[str] = request.form.get("taxId", None)
+        # User-declared input style: "auto" | "text" | "handwritten".
+        # text       -> embedded text/widgets only, no OCR pass.
+        # handwritten-> OCR (and the ink pass) every page.
+        input_style = (request.form.get("inputStyle") or "auto").strip().lower()
+        if input_style not in ("auto", "text", "handwritten"):
+            input_style = "auto"
 
         # --- Extract from each file ---
         all_results: list[dict] = []
         for data, fname in doc_data_list:
             try:
                 # ingest -> Document
-                doc = extract_pdf_pages(data, fname)
+                doc = extract_pdf_pages(data, fname, ocr_mode=input_style)
 
                 # One extraction per document, shared by the resolver.
                 extraction = extract_form(doc, form_type=requested_form_type)

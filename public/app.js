@@ -5,6 +5,7 @@ document.addEventListener('DOMContentLoaded', function() {
   const resultsSection = document.getElementById('resultsSection');
   const fileInput = document.getElementById('fileInput');
   const formTypeSelect = document.getElementById('formTypeSelect');
+  const inputTypeSelect = document.getElementById('inputTypeSelect');
   const taxIdInput = document.getElementById('taxIdInput');
   const taxIdQueryText = document.getElementById('taxIdQueryText');
   const taxIdMatched = document.getElementById('taxIdMatched');
@@ -406,6 +407,9 @@ document.addEventListener('DOMContentLoaded', function() {
     // Read values at submit time (not stale cached variables)
     const ft = formTypeSelect ? formTypeSelect.value : 'auto';
     if (ft && ft !== 'auto') formData.append('formType', ft);
+
+    const it = inputTypeSelect ? inputTypeSelect.value : 'auto';
+    if (it && it !== 'auto') formData.append('inputStyle', it);
 
     const taxId = taxIdInput ? taxIdInput.value.trim() : '';
     if (taxId) formData.append('taxId', taxId);

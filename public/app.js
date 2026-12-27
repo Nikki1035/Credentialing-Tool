@@ -127,6 +127,33 @@ document.addEventListener('DOMContentLoaded', function() {
   const downloadCsvBtn = document.getElementById('downloadCsvBtn');
   const downloadJsonBtn = document.getElementById('downloadJsonBtn');
 
+  // Export file naming: "{Provider Full Name}.{ext}" when every exported
+  // result resolves to the same provider; otherwise the generic fallback.
+  function providerExportName(res) {
+    const p = (res && res.provider) || {};
+    let nm = String(p.provider_name || p.full_name || p.name || '').trim();
+    if (!nm) {
+      nm = (String(p.first_name || '').trim() + ' ' + String(p.last_name || '').trim())
+        .replace(/\s+/g, ' ').trim();
+    }
+    return nm;
+  }
+  function safeFileStem(name, fallback) {
+    const s = String(name || '')
+      .replace(/[\\/:*?"<>|]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^[. ]+|[. ]+$/g, '');
+    return (s || fallback).slice(0, 120);
+  }
+  function exportFileName(results, ext, fallback) {
+    const names = (results || []).map(providerExportName);
+    if (names.length && names[0] && names.every(n => n === names[0])) {
+      return safeFileStem(names[0], fallback) + ext;
+    }
+    return fallback + ext;
+  }
+
   // Old export format (Provider Data Manager.html): one row per location
   if (downloadCsvBtn) downloadCsvBtn.addEventListener('click', function() {
     if (!lastResult && !allResults.length) { alert('Extract a form first.'); return; }
@@ -149,7 +176,7 @@ document.addEventListener('DOMContentLoaded', function() {
     });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([csv], {type: 'text/csv'}));
-    a.download = 'provider_data_export.csv'; a.click();
+    a.download = exportFileName(toExport, '.csv', 'provider_data_export'); a.click();
     URL.revokeObjectURL(a.href);
   });
   const providerDetailsTable = document.getElementById('providerDetailsTable');
@@ -227,7 +254,8 @@ document.addEventListener('DOMContentLoaded', function() {
     if (!lastResult) { alert('Extract a form first.'); return; }
     const blob = new Blob([JSON.stringify(lastResult, null, 2)], {type: 'application/json'});
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob); a.download = 'provider_extraction.json'; a.click();
+    a.href = URL.createObjectURL(blob);
+    a.download = exportFileName([lastResult], '.json', 'provider_extraction'); a.click();
     URL.revokeObjectURL(a.href);
   });
 
@@ -242,9 +270,11 @@ document.addEventListener('DOMContentLoaded', function() {
       if (!r.ok) throw new Error('Excel export failed (HTTP ' + r.status + ')');
       const blob = await r.blob();
       const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob); a.download = 'provider_extraction.xlsx'; a.click();
+      const results = allResults.length > 1 ? allResults : [lastResult];
+      a.href = URL.createObjectURL(blob);
+      a.download = exportFileName(results, '.xlsx', 'provider_extraction'); a.click();
       URL.revokeObjectURL(a.href);
-      setStatus('Excel downloaded: provider_extraction.xlsx');
+      setStatus('Excel downloaded: ' + a.download);
     }).catch(e => { console.error(e); setStatus('Excel export failed: ' + e.message); alert('Excel export failed: ' + e.message); });
   });
 

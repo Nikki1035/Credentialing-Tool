@@ -28,7 +28,10 @@ from collections import OrderedDict, defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
 from .models import Document, PageData, Line, Token
-from .fields import Observation, extract_observations, normalize_field_value, parse_combined_name
+from .fields import (
+    Observation, extract_observations, normalize_field_value, parse_combined_name,
+    _NAME_STOPWORDS, _looks_like_name_code,
+)
 from .normalize import normalize_tax_id
 
 
@@ -765,7 +768,34 @@ def _resolve_names(by_field: Dict[str, List[Observation]], fields: Dict[str, Any
             and not _matches_name(last_obs.value, sig_last)
             and _matches_name(comb.get("lastName", ""), sig_last)):
         last_obs = None
+    # A last-name observation made purely of practice-name words
+    # ("Cardiology Associates" / "Associates, P.C." bled from "Heartland
+    # Cardiology Associates, P.C.") is contamination, not an identity.
+    # Two+ meaningful words must ALL appear in the practice name, so a real
+    # surname shared with a practice ("Smith" of "Smith Family Practice")
+    # survives.
+    if last_obs is not None:
+        practice = " ".join(
+            str(fields.get(k) or "") for k in
+            ("practice_name", "group_corporate_name", "group_name_tax"))
+        practice_words = {w for w in re.split(r"\W+", practice.lower()) if w}
+        wds = [w for w in re.split(r"\W+", last_obs.value.lower())
+               if len(w) >= 4 and w not in {"pc", "inc", "llc", "pllc", "pa"}]
+        if (len(wds) >= 2 and len(practice_words) >= 3
+                and all(w in practice_words for w in wds)):
+            last_obs = None
     first_obs = _select_first(first_c, last_obs, sig_first)
+    # A lone surname token anchored to a "Physician Name" field completes
+    # the identity when the (Last) column produced nothing clean.
+    if last_obs is None and first_obs is not None:
+        for o in by_field.get("person_name", []):
+            v = o.value.strip()
+            if (v and o.page == first_obs.page and len(v) >= 3
+                    and re.fullmatch(r"[A-Za-z][A-Za-z.'’\-]+", v)
+                    and v.lower() not in _NAME_STOPWORDS
+                    and not _looks_like_name_code(v)):
+                last_obs = o
+                break
     if first_obs is not None:
         fields["first_name"] = first_obs.value
     if last_obs is not None:
@@ -886,6 +916,23 @@ def _build_global_fields(observations: List[Observation], locations: List[Dict[s
         best = _pick_best(by_field.get(field, []))
         if best is not None and best.value:
             fields[field] = best.value
+        # Specialty fragments: a reference/colleague table can split "Internal
+        # Medicine" into "Internal" and win on method rank; prefer the full
+        # multi-word value at near-equal confidence.
+        if field in ("specialty", "primary_specialty", "secondary_specialty"):
+            cands = by_field.get(field, [])
+            if best is not None and best.value and len(cands) > 1:
+                alt = None
+                for o in cands:
+                    if o is best or not o.value:
+                        continue
+                    if (o.confidence >= best.confidence - 0.05
+                            and len(o.value.split()) > len(best.value.split())
+                            and (alt is None
+                                 or len(o.value.split()) > len(alt.value.split()))):
+                        alt = o
+                if alt is not None:
+                    fields[field] = alt.value
 
     # Resolve the person identity robustly (labels + email/combined-name
     # signals) before composing display names.

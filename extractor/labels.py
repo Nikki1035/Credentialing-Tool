@@ -25,6 +25,11 @@ FIELD_PATTERNS: dict[str, list[str]] = {
         r"\bPractitioner(?:'s)?\s+Last\s+Name" + _OPT,
         r"\(\s*Last(?:\s+Name)?\s*\)",
         r"\bLastName\b",
+        # Bare column-header captions ("Last  First  Middle  Suffix").  The
+        # 2-word cap in _clean_name_value rejects left-aligned name RUNS
+        # ("Maya R. Ellison MD") so the ordered-name-row fallback still
+        # handles those layouts; aligned single surnames pass.
+        r"\bLast\b(?=\s+(?:First|First\s+Name|MI|Middle)\b)",
     ],
     "first_name": [
         r"\bFirst\s+Name\b(?:\s*\([^)]{0,25}\))?" + _OPT,
@@ -45,11 +50,11 @@ FIELD_PATTERNS: dict[str, list[str]] = {
         r"\bMiddle\s+(?:Name|Initial)\b(?:\s*\([^)]{0,30}\))?" + _OPT,
         r"\bM\.\s*I\.?" + _OPT,
         # Column caption style ("LAST NAME   FIRST   MIDDLE (JR., SR., ETC.)");
-        # a trailing colon is allowed ("Middle:" on scanned applications), and
-        # the colon form may be followed by the "Last" caption on the same
-        # joined line ("Middle: Last:").
+        # a trailing colon is allowed ("Middle:" on scanned applications), the
+        # colon form may be followed by the "Last" caption ("Middle: Last:"),
+        # and bare column headers ("Last  First  Middle  Suffix") match too.
         r"\bMiddle\b(?=\s*[:#]?\s*(?:\(|Name|Initial)"
-        r"|\s*[:#]?\s*(?=(?:LAST|Last\b)\b|$))",
+        r"|\s*[:#]?\s*(?=(?:LAST|Last\b|SUFFIX|Suffix\b|FIRST|First\b)\b|$))",
         r"\(\s*(?:Middle(?:\s+Name)?|MI)\s*\)",
         r"\bMiddleName\b",
     ],
@@ -76,9 +81,11 @@ FIELD_PATTERNS: dict[str, list[str]] = {
     ],
     "degree": [
         r"\bProfessional\s+Degree(?:\(?s\)?)?" + _OPT,
-        r"\bDegree" + _OPT,
+        r"\bDegrees?\b" + _OPT,
         r"\bProvider\s+Type(?:\s*\([^)]{0,60}\))?" + _OPT,
-        r"\bCredentials?" + _OPT,
+        # Trailing \b: the running header "Uniform Credentialing Application"
+        # on every page must NOT match as a degree caption.
+        r"\bCredentials?\b" + _OPT,
     ],
     "suffix": [
         r"\bSuffix\b(?:\s*\([^)]{0,40}\))?" + _OPT,
@@ -259,9 +266,11 @@ FIELD_PATTERNS: dict[str, list[str]] = {
         r"\bSpecialty\s+practiced\s+at\s+this\s+(?:site|location)" + _OPT,
         r"\bClinical\s+Specialty" + _OPT,
         r"\b(?:Areas?\s+of\s+)?Clinical\s+Expertise" + _OPT,
-        # Not "specialty(ies)." inside an instruction sentence.  No trailing
-        # \b: widget field names like "Specialty1.11.0.0" rely on the prefix.
-        r"\bSpecialty(?!\(?ies)" + _OPT,
+        # Not "specialty(ies)." inside an instruction sentence, and not the
+        # "Single/Multi-Specialty Group" practice-type checkbox options.  No
+        # trailing \b: widget field names like "Specialty1.11.0.0" rely on
+        # the prefix.
+        r"\bSpecialty(?!\(?ies)(?!\s*Group\b)" + _OPT,
     ],
     "board_name": [
         r"\b(?:Primary|Secondary)\s+Specialty\s+Board" + _OPT,

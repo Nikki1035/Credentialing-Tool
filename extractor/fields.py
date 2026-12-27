@@ -146,7 +146,9 @@ _DAYS_OR_TIME = re.compile(
 )
 
 _TAXONOMY_RE = re.compile(r"\b[0-9]{3}[A-Z][0-9]{5}[A-Z]\b")
-_TAXONOMY_LOOSE_RE = re.compile(r"\b[0-9]{3}[A-Z0-9][0-9]{4,5}[A-Z0-9]\b")
+# Real codes like "207RI0011X" (Interventional Cardiology) carry letters in
+# the middle; the all-digit case is filtered separately (that is an NPI).
+_TAXONOMY_LOOSE_RE = re.compile(r"\b[0-9]{3}[A-Z0-9]{5,6}[A-Z0-9]\b")
 
 
 def _strip_edges(value: str) -> str:
@@ -224,8 +226,25 @@ def _clean_name_value(raw: str, field: str, trust: bool = False) -> str:
         # Reject instruction fragments containing function words.
         if any(w.strip(".,;:").lower() in _NAME_STOPWORDS for w in s.split()):
             return ""
+    # Placeholder answers ("None" under an AKA column) are never names.
+    if _is_placeholder(s):
+        return ""
+    # Bare two-letter state codes bled from address lines ("KS") are not
+    # first/middle names.  (Restricted to first/middle: "MA" is a real
+    # surname and must survive in last_name.)
+    if field in ("first_name", "middle_name"):
+        bare2 = s.strip(".,;:")
+        if len(bare2) == 2 and bare2.upper() in US_STATES:
+            return ""
     words = s.split()
-    max_words = 1 if field == "middle_name" else 4
+    if field == "middle_name":
+        max_words = 1
+    elif field in ("last_name", "other_last_name"):
+        # A 3+ word "surname" is a left-aligned name run bled from the whole
+        # identity block, not a surname.
+        max_words = 2
+    else:
+        max_words = 4
     if len(words) > max_words:
         return ""
     allowed = re.compile(r"^[A-Za-z][A-Za-z'’\-\.]*(?:,)?$")
@@ -240,6 +259,19 @@ def _clean_name_value(raw: str, field: str, trust: bool = False) -> str:
         if w2.strip(".").lower() in _CAPTION_WORDS:
             return ""
         cleaned_words.append(w2)
+    if not cleaned_words:
+        return ""
+    # A lone credential token ("MD") bled from the degree column is not a
+    # first/middle name (last names like "Ma" must survive, so last_name is
+    # exempt from the single-token rejection).  Multi-token names keep
+    # trailing credentials stripped — including last_name ("Ellison MD" ->
+    # "Ellison"): the degree is not part of any name.
+    from .normalize import is_credential
+    if len(cleaned_words) == 1 and field in ("first_name", "middle_name") \
+            and is_credential(cleaned_words[0].strip(".")):
+        return ""
+    while len(cleaned_words) > 1 and is_credential(cleaned_words[-1].strip(".,")):
+        cleaned_words.pop()
     if not cleaned_words:
         return ""
     if field == "middle_name" and len(cleaned_words) == 1 and len(cleaned_words[0]) > 1:
@@ -287,6 +319,9 @@ def _valid_id_text(raw: str, *, max_len: int = 30) -> str:
         return ""
     if not re.search(r"\d", s):
         return ""
+    # Date-range contamination ("01-01-2026-12-31-2026") is not an id.
+    if re.search(r"\b\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\b", s):
+        return ""
     if s.upper() in {"NONE", "N/A", "NA", "NULL"}:
         return ""
     return s
@@ -315,6 +350,10 @@ def _clean_city_county(raw: str) -> str:
     # Placeholder answers and printed option text ("None - no accreditations
     # listed", "Decline to state") are not place names.
     if _is_placeholder(s) or re.search(r"\bdecline\s+to\b", s, re.I):
+        return ""
+    # Form-chrome fragments bled from instruction rows ("provider relate that
+    # to does creden- not") are not place names.
+    if re.search(r"\b(?:provider|providers|creden\w*|relate|credentialing)\b", s, re.I):
         return ""
     # Role / form-vocabulary words are never place names — catches caption and
     # signature-block bleed ("Administrator Sarah Bennett", "Restrictions").
@@ -563,7 +602,59 @@ def _clean_specialty(raw: str) -> str:
     if re.search(r"\b(?:from\s*/\s*to|restrictions?|digit|associated|council|foreign)\b",
                  s, re.I):
         return ""
-    if re.search(r"\b(?:taxonomy|practitioners?|secondary\s+specialty|primary\s+specialty|specialty)\b", s, re.I):
+    if re.search(r"\b(?:taxonomy|practitioners?|secondary\s+specialt(?:y|ies)|"
+                 r"primary\s+specialt(?:y|ies)|specialt(?:y|ies))\b", s, re.I):
+        return ""
+    # Practice-type checkbox options ("Group Single"/"Group Multi"/"Solo") and
+    # processing-chrome ("RESPONSE MAY CAUSE PROCESSING DELAYS AND REQUIRE
+    # FOLLOW-UP", "in the space provided") are never a specialty answer.
+    if s.lower() in {"group single", "group multi", "solo", "single", "multi",
+                     "group", "specialty group", "single specialty group",
+                     "multi-specialty group"}:
+        return ""
+    if re.search(r"\b(?:response|delays?|require|follow-?up|processing|provided)\b",
+                 s, re.I):
+        return ""
+    # Instruction-sentence chrome ("listed in the directory under this
+    # specialty", "by your professional liability insurance", "on the
+    # attached form located", "is to be noted", "including if", "COLLEAGUE",
+    # "to own, operate, manage, or participate") is never a specialty.
+    if re.search(r"\b(?:under\s+this|insurance|liability|coverage|submit\w*|"
+                 r"attached|noted|identifiers|including|colleagues?|operate|"
+                 r"participate|manage|own|sub|located|forms?|codes?|"
+                 r"additional|attended|dates?|locations?|who|whom|whose|"
+                 r"your|you|his|her|him|their|physicians?|covering|partner|"
+                 r"hospital[\s-]based|obtain|verificat\w*|either|every)\b",
+                 s, re.I):
+        return ""
+    # Office-hours day names bled from an adjacent hours column.
+    if re.search(r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|"
+                 r"sunday)\b", s, re.I):
+        return ""
+    # An internal sentence period means the value is stitched-together
+    # instruction prose ("practice locations. Vasquez"), not a specialty.
+    if re.search(r"\.\s", s):
+        return ""
+    # A lone function word is not a specialty; neither is a value that
+    # STARTS with one ("and hospital …") or carries a person-name initial
+    # ("Elena M. Vasquez" bled from a reference list).
+    _FN_WORDS = {"and", "or", "the", "of", "to", "in", "for", "with",
+                 "is", "are", "be", "by", "at", "on", "as", "an",
+                 "including", "not", "if"}
+    if s.lower() in _FN_WORDS or s.lower().split()[0] in _FN_WORDS:
+        return ""
+    if re.search(r"\b[A-Za-z]\.\s", s):
+        return ""
+    # Education-table column chrome ("Post-Graduate Education Institution
+    # Name", "Institution Your Program Director") is never a specialty.
+    if re.search(r"\b(?:institution|post-?graduate|undergraduate|curricul\w*|vitae|"
+                 r"program\s+(?:name|director))\b", s, re.I):
+        return ""
+    # Disciplinary-questionnaire chrome ("dismissed, arbitrated",
+    # "declined or not") is never a specialty.
+    if re.search(r"\b(?:dismissed|arbitrat\w*|declined|resign\w*|terminat\w*|"
+                 r"suspend\w*|sanction\w*|reprimand\w*|probation|revocation|"
+                 r"investigat\w*)\b", s, re.I):
         return ""
     if re.search(r"\b(?:accepting|existing|patients?|gender|limitations?|panel|open|closed|"
                  r"hours|phone|fax|email|address|city|state|zip|county|yes|no|"
@@ -600,7 +691,9 @@ def _clean_taxonomy(raw: str) -> str:
     if m:
         return m.group(0)
     m = _TAXONOMY_LOOSE_RE.search(s)
-    if m:
+    # A real taxonomy code always contains letters; an all-digit 10-run is an
+    # NPI that bled in from the adjacent identifier column.
+    if m and re.search(r"[A-Z]", m.group(0)):
         return m.group(0)
     return ""
 
@@ -672,10 +765,16 @@ def normalize_field_value(field: str, raw: object, label_text: str = "",
         return normalize_state(text)
 
     if field in {"license_status_code", "license_type"}:
-        return _clean_short_code(text, max_len=12)
+        v = _clean_short_code(text, max_len=12)
+        # ID-like digit runs ("G482917", "39284") are bled from neighboring
+        # number columns, not type/status answers.
+        if v and len(re.sub(r"\D", "", v)) >= 3:
+            return ""
+        return v
 
     if field in {"license_issue_date", "license_expiration_date",
-                 "dea_issue_date", "dea_expiration_date"}:
+                 "dea_issue_date", "dea_expiration_date",
+                 "board_expiration_date"}:
         return extract_date(text) or extract_comb_date(text)
 
     if field == "ssn":
@@ -721,7 +820,7 @@ def normalize_field_value(field: str, raw: object, label_text: str = "",
         m = re.search(r"[A-Za-z0-9][A-Za-z0-9\-/]{0,17}", s)
         return m.group(0) if m else ""
 
-    if field in {"city", "county"}:
+    if field in {"city", "county", "billing_city"}:
         return _clean_city_county(text)
 
     if field == "state":
@@ -769,7 +868,8 @@ def normalize_field_value(field: str, raw: object, label_text: str = "",
                    "same as above", "same as practice name", "n/a", "na", "none"}:
             return ""
         if field in {"practice_name", "group_corporate_name"} and re.search(
-                r"\b(?:email|phone|fax|tax id|npi|address|suite|city|state|zip)\b", low):
+                r"\b(?:email|phone|fax|tax id|npi|address|suite|city|state|zip"
+                r"|must|exactly|irs)\b", low):
             return ""
         # A lone function word is instruction prose, never a business name
         # ("... Ownership Interest in Practice Name in ...").
@@ -778,8 +878,9 @@ def normalize_field_value(field: str, raw: object, label_text: str = "",
                 "at", "is", "it", "as", "by", "with", "from", "this", "that"}:
             return ""
         if field == "board_name" and re.search(
-                r"\b(?:exam|exams|applicable|certification\s+of|code|codes|code\s+lists?|"
-                r"initial|recert|date\s+of|specialty\s+boards?|under\s+this|"
+                r"\b(?:exam|exams|applicable|certification\s+of|code|codes|initial|"
+                r"recertif\w*|certificate\s+no|expiration|dates?|month\s*/\s*year|"
+                r"specialty\s+boards?|under\s+this|"
                 r"mm\s*dd\s*yyyy|dd\s*mm\s*yyyy|mm\s*/\s*dd\s*/\s*yyyy)\b", low):
             return ""
         # Date-format placeholders are comb-header chrome, never a board.
@@ -945,11 +1046,10 @@ def _clean_degree(raw: str) -> str:
     """Accept only plausible credential tokens (MD, DO, PhD, ...)."""
     from .normalize import is_credential, normalize_credential
 
-    # Printed option lists "(MD, DO, DDS, ...)" are form chrome, not answers.
-    # Check the RAW text: clean_value() strips parentheses at the edges.
-    if "(" in str(raw) or ")" in str(raw):
-        return ""
-    s = clean_value(raw, 80)
+    # Parenthesized spans are either an answer expansion ("MD (Doctor of
+    # Medicine)" keeps MD) or a printed option list ("(MD, DO, DDS, ...)" —
+    # the inner list is rejected below as 2+ credentials).
+    s = clean_value(re.sub(r"\([^)]*\)", " ", str(raw)), 80)
     if not s:
         return ""
     creds: list[str] = []
@@ -982,9 +1082,15 @@ def _clean_degree(raw: str) -> str:
     for c in creds:
         if c and c.upper() not in [u.upper() for u in uniq]:
             uniq.append(c)
+    # Instruction fragments around a credential are chrome, not answers:
+    # "ISSUING DEGREE (DO NOT ABBREVIATE)" must not yield "DO".
+    if re.search(r"\b(?:not|no|abbreviate|only|etc|please|other)\b", s, re.I):
+        return ""
     # A printed option list ("MD, DO, DC, MSW" / "MD/DO/DC/PhD/MSW/...") is
-    # form chrome, not an entered degree; real answers are 1-2 credentials.
-    if len(uniq) >= 3:
+    # form chrome, not an entered degree.  On flattened forms a dual degree
+    # ("MD, PhD") is indistinguishable from a truncated option row, so 2+
+    # credentials are treated as chrome.
+    if len(uniq) >= 2:
         return ""
     return ", ".join(uniq)
 
@@ -1149,11 +1255,15 @@ def _tokens_for_column(tokens: list[Token], col_x0: float, col_x1: float) -> lis
     for tok in tokens:
         cx = (tok.x0 + tok.x1) / 2.0
         # A wide widget belongs to the column its left edge starts in, or where
-        # its centre sits, or (for a full-width name box) where it overlaps.
+        # its centre sits, or (for a full-width name box / left-aligned value
+        # row) where it overlaps the column.
         if tok.x0 >= col_x0 - 4 and tok.x0 < col_x1:
             selected.append(tok)
         elif tok.x0 < col_x0 and tok.x1 > col_x0 + 2 and cx < col_x1:
-            selected.append(tok)
+            # Overlap-from-the-left: a row label ("Name") bleeding into this
+            # column is not a value, but a real word is.
+            if tok.text.strip(".,;:").lower() not in _CAPTION_WORDS:
+                selected.append(tok)
         elif col_x0 <= cx < col_x1:
             selected.append(tok)
     return selected
@@ -1219,7 +1329,8 @@ def _column_candidates(hit: _LabelHit, lines: list[Line], col_x0: float, col_x1:
                        above: bool, window: float = 60.0,
                        next_x0: Optional[float] = None,
                        caption_rows: Optional[set] = None,
-                       table_state_row: bool = False) -> list[tuple[float, str, list[Token]]]:
+                       table_state_row: bool = False,
+                       paren_line_block: bool = False) -> list[tuple[float, str, list[Token]]]:
     """Find positioned tokens in the same column directly above/below a label.
 
     Token-level vertical tests (rather than whole-line y0/y1) matter because
@@ -1247,13 +1358,25 @@ def _column_candidates(hit: _LabelHit, lines: list[Line], col_x0: float, col_x1:
             if first_tok is not None and re.fullmatch(r"[A-Za-z]{2}", first_tok.text) \
                     and first_tok.text.upper() in US_STATES:
                 continue
+        if paren_line_block and ("(" in other.text or ")" in other.text):
+            # Degree values never carry parentheses; a parenthesized candidate
+            # row is an instruction/option example ("Type of Program
+            # (Psychology, Public Health, MBA, etc.)") whose isolated tokens
+            # must not become degree values.
+            continue
         eligible: list[Token] = []
         for tok in other.tokens:
             if above:
                 if tok.cy < edge - 1.0 and tok.y1 >= edge - window:
                     eligible.append(tok)
             else:
-                if tok.cy > edge + 1.0 and tok.y0 <= edge + window:
+                # A token qualifies when its centre is below the caption box
+                # OR its whole row starts below the caption's top (scanned
+                # forms overlap: the OCR caption box extends over the typed
+                # value row, e.g. "Last Name:" bottom at 267 vs "Patel" at
+                # 263-270 — the cy test alone would drop the real value).
+                if ((tok.cy > edge + 1.0 or other.y0 >= hit.y0 + 3.0)
+                        and tok.y0 <= edge + window):
                     eligible.append(tok)
         if not eligible:
             continue
@@ -1266,6 +1389,15 @@ def _column_candidates(hit: _LabelHit, lines: list[Line], col_x0: float, col_x1:
             col_tokens = [t for t in col_tokens
                           if len(t.text) == 1
                           or abs(t.x0 - ref) <= abs(next_x0 - t.x0)]
+        # Mixed-source row: on scanned-and-typed forms the typed value
+        # (native text) shares the visual row with OCR'd printed question
+        # text ("Patel Is there any other name under which ...").  The
+        # native tokens are the entered value; the OCR words are chrome.
+        srcs = {t.source for t in col_tokens}
+        if "text" in srcs and (srcs & {"ocr", "ocr_ink"}):
+            nat = [t for t in col_tokens if t.source in ("text", "widget")]
+            if nat:
+                col_tokens = nat
         if not col_tokens:
             continue
         raw_val, chosen = _assemble_column_value(col_tokens, hit.field)
@@ -1584,7 +1716,8 @@ def extract_observations(doc: Document, trust_hints: str = "person") -> list[Obs
                     method = "above" if above else "below"
                     neighbors = _column_candidates(hit, lines, col_x0, col_x1, above=above,
                                                   next_x0=next_x0, caption_rows=cap_rows,
-                                                  table_state_row=table_state)
+                                                  table_state_row=table_state,
+                                                  paren_line_block=(field == "degree"))
                     for rank, (gap, raw_val, chosen) in enumerate(neighbors):
                         src = _dominant_source(chosen)
                         avg_conf = sum(t.conf for t in chosen) / len(chosen)
@@ -1639,7 +1772,16 @@ def extract_observations(doc: Document, trust_hints: str = "person") -> list[Obs
     existing_fields = {o.field for o in observations}
     missing_names = [f for f in ("last_name", "first_name", "middle_name", "suffix")
                      if f not in existing_fields]
-    if missing_names:
+    # A 2+ word last_name observation is usually a left-aligned name RUN
+    # captured whole by a column caption ("Ellison Maya" from "Last First
+    # MI").  Remember its first token so the ordered-row parse below can
+    # confirm the run and emit the structured surname.
+    weak_last_tok = ""
+    for o in observations:
+        if o.field == "last_name" and len(o.value.split()) >= 2:
+            weak_last_tok = o.value.split()[0]
+            break
+    if missing_names or weak_last_tok:
         _ROW_SKIP = {w.lower() for w in ("last", "first", "middle", "mi", "name",
                                          "suffix", "jr", "sr", "ii", "iii", "iv",
                                          "etc", "maiden", "none", "n/a", "na")}
@@ -1650,7 +1792,10 @@ def extract_observations(doc: Document, trust_hints: str = "person") -> list[Obs
                 col_hits = sorted((h for h in hits if h.field in
                                    ("last_name", "first_name", "middle_name", "suffix")),
                                   key=lambda h: h.x0)
-                if len(col_hits) < 2:
+                # Two captions normally anchor the ordered parse; a single
+                # caption is enough when confirming a captured name run
+                # (weak_last_tok), e.g. IL headers "Last  First  MI".
+                if len(col_hits) < 2 and not weak_last_tok:
                     continue
                 # Nearest value row just above OR below the caption row.
                 value_line = None
@@ -1688,14 +1833,23 @@ def extract_observations(doc: Document, trust_hints: str = "person") -> list[Obs
                 if len(vals) < len(col_hits):
                     continue
                 for hit, tok in zip(col_hits, vals):
-                    if hit.field not in missing_names:
+                    allow = hit.field in missing_names
+                    if (not allow and hit.field == "last_name" and weak_last_tok
+                            and tok.text.strip(".,:") == weak_last_tok):
+                        # The run's Last-column token confirms the multiword
+                        # observation is a captured name run; emit the
+                        # structured surname — its "below" method outranks
+                        # the run-slice "above" observation.
+                        allow = True
+                    if not allow:
                         continue
                     obs = _make_observation(hit.field, tok.text, page.number, "below",
                                             hit.text, _dominant_source([tok]),
                                             (tok.x0, tok.y0, tok.x1, tok.y1), 0.82, li)
                     if obs:
                         observations.append(obs)
-                        missing_names.remove(hit.field)
+                        if hit.field in missing_names:
+                            missing_names.remove(hit.field)
                 if not missing_names:
                     break
             if not missing_names:

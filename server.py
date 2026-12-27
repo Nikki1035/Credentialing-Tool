@@ -9,6 +9,7 @@ Provides local-only API endpoints:
 from __future__ import annotations
 
 import os
+import re
 import uuid
 from collections import OrderedDict
 from typing import Optional
@@ -467,8 +468,26 @@ def api_export_excel():
     buf = BytesIO()
     wb.save(buf)
     buf.seek(0)
+    # Provider-named download: "First Last.xlsx" when every payload in the
+    # export resolves to the same provider name; generic otherwise.
+    download_name = "provider_extraction.xlsx"
+    names = []
+    for pl in payloads:
+        prov = pl.get("provider") or {}
+        nm = str(prov.get("provider_name") or prov.get("full_name")
+                 or prov.get("name") or "").strip()
+        if not nm:
+            nm = " ".join(x for x in (
+                str(prov.get("first_name") or "").strip(),
+                str(prov.get("last_name") or "").strip()) if x)
+        names.append(nm)
+    if names and names[0] and all(n == names[0] for n in names):
+        safe = re.sub(r'[\\/:*?"<>|]+', " ", names[0])
+        safe = re.sub(r"\s+", " ", safe).strip(" .")[:120]
+        if safe:
+            download_name = safe + ".xlsx"
     return send_file(buf, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                     as_attachment=True, download_name="provider_extraction.xlsx")
+                     as_attachment=True, download_name=download_name)
 
 
 @app.post("/api/extract")

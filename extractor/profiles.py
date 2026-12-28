@@ -444,8 +444,10 @@ _HEADING_ANCHORS: List[Tuple[re.Pattern, str, Optional[int], bool]] = [
     (re.compile(r"\bsection\s+4\s+practice\s+location\s+information\b(?!\s*[-\u2013]\s*page)", re.I), "primary", None, False),
     # "SECTION <letter> … primary/additional site" — KAPER uses K/M/I, the IL
     # Appendix uses H (primary) / I (additional); accept any single letter.
-    (re.compile(r"\bsection\s+[a-z]\b.*\bprimary\s+site\b", re.I), "primary", None, False),
-    (re.compile(r"\bsection\s+[a-z]\b.*\badditional\s+site\b", re.I), "additional", None, False),
+    # The lookahead skips the companion "… SITE TAX INFORMATION" sections (IL
+    # Appendix L/N), which carry tax IDs, not practice addresses.
+    (re.compile(r"\bsection\s+[a-z]\b.*\bprimary\s+site\b(?!\s*tax)", re.I), "primary", None, False),
+    (re.compile(r"\bsection\s+[a-z]\b.*\badditional\s+site\b(?!\s*tax)", re.I), "additional", None, False),
     (re.compile(r"\bprimary\s+practice\s+location\b", re.I), "primary", None, False),
     (re.compile(r"\bprimary\s+practice\b(?!s)", re.I), "primary", None, False),
     (re.compile(r"\b(?:second|2nd)\s+practice\s+location\b", re.I), "secondary", None, False),
@@ -873,6 +875,19 @@ def _pick_in_segment(cands: List[Observation],
                     if re.match(r"\d", (o.value or "").strip())]
         if numbered:
             cands = numbered
+        # "… Office Street Address" is the physical practice location; a
+        # sibling "… Office Mailing Address (if different)" is the billing /
+        # mail drop and must not win the practice street.  MS Exhibit A put
+        # both on one row ("5820 West 112th Street" | "8700 State Line Road")
+        # and the mailing column won by 1pt of y.  Only demote the mailing
+        # label when a street label is actually competing.
+        def _street_label(o: Observation) -> bool:
+            lab = (o.label_text or "").lower()
+            return "mailing" not in lab and "street" in lab
+        street_labs = [o for o in cands if _street_label(o)]
+        if street_labs and any("mailing" in (o.label_text or "").lower()
+                               for o in cands):
+            cands = street_labs
     if is_fallback:
         non_inline = [o for o in cands
                       if (o.label_text or "") != "inline address"]

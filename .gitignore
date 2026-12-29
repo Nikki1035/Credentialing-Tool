@@ -4,3 +4,7 @@ tmp_uploads/
 .venv/
 venv/
 *.log
+
+# Local handoff notes — never committed/pushed
+handoff.md
+rules.md

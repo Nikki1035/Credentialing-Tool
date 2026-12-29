@@ -686,9 +686,33 @@ def _name_email_signals(fields: Dict[str, Any]) -> Tuple[str, str]:
 
 
 def _parse_combined_sources(by_field: Dict[str, List[Observation]]) -> List[Tuple[int, Dict[str, str]]]:
-    """Parse ``person_name`` observations (running headers, signature lines)."""
+    """Parse ``person_name`` observations (running headers, signature lines).
+
+    Organization names are not identities.  A running header or signature line
+    that repeats the practice / group / corporate name ("Hill Country
+    Orthopedic Associates, PA") would otherwise parse as a person (first
+    "Hill", last "Associates", credential "PA") and — carrying a credential —
+    sort ahead of the real signature, out-signalling the true surname.  Any
+    person_name observation that matches a practice/org name is skipped.
+    """
+    def _norm(v: object) -> str:
+        return re.sub(r"\s+", " ", re.sub(r"[.,;]", "", str(v or "").lower())).strip()
+
+    org_values: List[str] = []
+    for f in ("practice_name", "group_corporate_name", "group_name_tax"):
+        for o in by_field.get(f, []):
+            nv = _norm(o.value)
+            if len(nv) >= 6:
+                org_values.append(nv)
+
     parsed: List[Tuple[int, Dict[str, str]]] = []
     for o in by_field.get("person_name", []):
+        nv = _norm(o.value)
+        if nv and any(nv == ov
+                      or (len(nv) >= 8 and nv in ov)
+                      or (len(ov) >= 8 and ov in nv)
+                      for ov in org_values):
+            continue
         p = parse_combined_name(o.value)
         if p.get("firstName") and p.get("lastName"):
             parsed.append((o.page, p))

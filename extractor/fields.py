@@ -751,7 +751,7 @@ def normalize_field_value(field: str, raw: object, label_text: str = "",
             return ", ".join(npis)
         return npis[0]
 
-    if field in {"tax_id", "individual_tax_id", "group_tax_id", "primary_tax_id"}:
+    if field in {"tax_id", "individual_tax_id", "group_tax_id", "primary_tax_id", "tax_id_other"}:
         return extract_tax_id(text)
 
     if field == "caqh_id":
@@ -760,7 +760,7 @@ def normalize_field_value(field: str, raw: object, label_text: str = "",
             return digits
         return ""
 
-    if field in {"medicare_id", "medicaid_id", "license_number", "dea_number", "upin"}:
+    if field in {"medicare_id", "medicaid_id", "license_number", "dea_number", "upin", "site_specific_medicaid"}:
         return _valid_id_text(text, max_len=30)
 
     if field in {"license_state", "dea_state", "medicaid_state"}:
@@ -780,7 +780,7 @@ def normalize_field_value(field: str, raw: object, label_text: str = "",
         return extract_date(text) or extract_comb_date(text)
 
     if field == "ssn":
-        m = re.search(r"\b(\d{3})[\s\-]?(\d{2})[\s\-]?(\d{3,4})\b", text)
+        m = re.search(r"\b(\d{3})[\s\-]?(\d{2})[\s\-]?(\d{4})\b", text)
         if m:
             return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
         # Comb/spaced digits: "9 2 1 - 6 4 - 8 6 1 3" -> 921-64-8613
@@ -825,20 +825,23 @@ def normalize_field_value(field: str, raw: object, label_text: str = "",
     if field in {"city", "county", "billing_city"}:
         return _clean_city_county(text)
 
-    if field == "state":
+    if field in {"state", "billing_state"}:
         return normalize_state(text)
 
-    if field == "zip":
+    if field in {"zip", "billing_zip"}:
         return extract_zip(text)
 
-    if field in {"phone", "fax", "billing_phone", "billing_fax"}:
+    if field in {"phone", "fax", "billing_phone", "billing_fax", "back_office_phone"}:
         return extract_phone_labeled(text)
 
     if field in {"accepting_new_patients", "handicap_accessible",
-                 "telemedicine", "teledentistry"}:
+                 "telemedicine", "teledentistry",
+                 "parking_accessible", "entrance_accessible",
+                 "restroom_accessible", "exam_room_accessible",
+                 "elevator_accessible", "ramp_accessible"}:
         return _clean_yes_no(text)
 
-    if field == "email":
+    if field in {"email", "billing_email"}:
         return extract_email(text)
 
     if field == "website":
@@ -923,7 +926,7 @@ def _clean_yes_no(raw: str) -> str:
         marked = _marked_option(s, ("YES", "NO"),
                                 "before" if conv == "after" else "after")
     if marked:
-        return marked
+        return marked.capitalize()
     yes = bool(re.search(r"\byes\b|\byes\.|\by\b", low))
     no = bool(re.search(r"\bno\b|\bnone\b|\bn\b", low))
     if yes and not no:
@@ -989,7 +992,7 @@ def _marked_option(raw: str, options: tuple[str, ...], conv: str = "before") -> 
     def _opt_at(i: int) -> str:
         t2c = toks[i].strip(".·•,")
         for opt in options:
-            if t2c == opt or t2c.startswith(opt):
+            if t2c == opt:
                 return opt
         return ""
 
@@ -1028,7 +1031,7 @@ def _clean_gender(raw: str) -> str:
         marked = _marked_option(s, ("MALE", "FEMALE"),
                                 "before" if conv == "after" else "after")
     if marked:
-        return marked.title()
+        return marked.capitalize().title()
     low = s.lower()
     female = bool(re.search(r"\bfemale\b|\bf\b(?![a-z])", low))
     male = bool(re.search(r"\bmale\b|\bm\b(?![a-z])", low))
@@ -1899,9 +1902,11 @@ def extract_observations(doc: Document, trust_hints: str = "person") -> list[Obs
                         observations.append(obs)
                         if hit.field in missing_names:
                             missing_names.remove(hit.field)
-                if not missing_names:
+                        if hit.field == "last_name":
+                            weak_last_tok = False
+                if not missing_names and not weak_last_tok:
                     break
-            if not missing_names:
+            if not missing_names and not weak_last_tok:
                 break
 
     # AcroForm field-name hints (dedupe exact duplicates later for efficiency).

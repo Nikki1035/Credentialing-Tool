@@ -286,7 +286,6 @@ FORM_REGISTRY: List[Dict[str, Any]] = [
         "extractor": None,
         "patterns": _P(
             (r"quick\s+reference\s+guide", 0.96),
-            (r"dentist", 0.70),
         ),
     },
     {
@@ -511,7 +510,7 @@ def _anchor_from_label(label_text: str, obs: Optional[Observation] = None):
         return ("covering", None)
     if "secondary" in lbl:
         return ("secondary", None)
-    if re.search(r"\bprimary\b", lbl):
+    if "different from primary" not in lbl and re.search(r"\bprimary\b", lbl):
         return ("primary", None)
     if "additional" in lbl or re.search(r"\bother\b[^:]{0,30}(office|practice|location|site)", lbl):
         m2 = re.search(r"#\s*(\d+)", lbl)
@@ -1288,7 +1287,8 @@ def _caqh_section_pages(doc: Document) -> Dict[str, Any]:
     # section or at the first supplemental bundle.
     sec4_primary: set = set()
     if sec4_start:
-        stop = supp_starts[0] if supp_starts else total + 1
+        supp_after = [s for s in supp_starts if s > sec4_start]
+        stop = supp_after[0] if supp_after else total + 1
         for p in range(sec4_start, stop):
             top = _top_section_no(doc.pages[p - 1])
             if top is not None and top != 4:
@@ -1779,9 +1779,10 @@ def _extract_caqh(doc: Document, observations: List[Observation],
         first_name, last_name = (fn or ""), ln            # aligned
     elif sig_last and fn is not None and _matches_name(fn, sig_last):
         first_name, last_name = (ln or ""), fn            # shifted -> swap
+    elif fn is not None and ln is not None:
+        first_name, last_name = ln, fn                     # legacy default
     else:
-        first_name = ln if fn is not None else (fn or "")  # legacy default
-        last_name = fn if fn is not None else (ln or "")
+        first_name, last_name = (fn or ""), (ln or "")
     other_first_name = oln if ofn is not None else (ofn or "")
     other_last_name = ofn if ofn is not None else (oln or "")
     middle_name = mn if mn is not None else (omn or "")

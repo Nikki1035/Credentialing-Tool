@@ -62,7 +62,8 @@ def _global_tax_id(fields: Dict[str, Any]) -> str:
 _LOCATION_KEYS = [
     "street", "suite", "city", "state", "zip", "county", "phone", "fax",
     "email", "hours", "group_npi", "practice_name", "office_manager",
-    "billing_contact",
+    "billing_contact", "back_office_phone", "site_specific_medicaid",
+    "group_name_tax", "group_number",
     # questionnaire / billing details — emitted only when present
     "accepting_new_patients", "handicap_accessible", "telemedicine",
     "billing_address", "billing_city", "billing_state", "billing_zip",
@@ -155,6 +156,10 @@ def _empty_provider() -> Dict[str, Any]:
         "individual_npi": "",
         "group_npi": "",
         "specialties": [],
+        "specialty_count": 0,
+        "primary_specialty": "",
+        "secondary_specialty": "",
+        "specialties_display": "",
         "board": {"name": None, "expiration": None},
     }
 
@@ -210,6 +215,7 @@ def resolve_provider(
     raw_fields: Dict[str, Any] = dict(extraction.get("fields") or {})
     raw_locations: List[Dict[str, Any]] = extraction.get("locations") or []
 
+    tax_id_query = tax_id_query.strip() if isinstance(tax_id_query, str) else tax_id_query
     tax_ids_found = list(_collect_tax_ids(raw_fields, raw_locations).keys())
     norm_query = normalize_tax_id(tax_id_query) if tax_id_query else ""
     query_matched = bool(norm_query) and norm_query in tax_ids_found
@@ -258,6 +264,7 @@ def resolve_provider(
                     f"excluded (tax ID {loc['tax_id'] or 'unspecified'} ≠ queried {norm_query})"
                 )
         locations = kept
+        raw_fields["tax_id"] = norm_query
     else:
         available_tax_ids = tax_ids_found
 
@@ -267,7 +274,7 @@ def resolve_provider(
     # --- Group / office NPI rollup (NPI-2): the global group NPI plus every
     # per-location group NPI, de-duplicated in discovery order. ---
     group_npis: List[str] = []
-    if provider.get("group_npi"):
+    if not (tax_id_query and query_matched) and provider.get("group_npi"):
         group_npis.append(provider["group_npi"])
     for loc in locations:
         for g in (loc.get("group_npis")

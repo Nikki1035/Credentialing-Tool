@@ -158,7 +158,11 @@ document.addEventListener('DOMContentLoaded', function() {
   // Old export format (Provider Data Manager.html): one row per location
   if (downloadCsvBtn) downloadCsvBtn.addEventListener('click', function() {
     if (!lastResult && !allResults.length) { alert('Extract a form first.'); return; }
-    const q = v => '"' + String(v === null || v === undefined ? '' : v).replace(/"/g, '""') + '"';
+    const q = v => {
+      let s = String(v === null || v === undefined ? '' : v);
+      if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+      return '"' + s.replace(/"/g, '""') + '"';
+    };
     // Street number + street + suite together, then city/state/zip follow.
     const fullAddress = loc => [loc.street, loc.suite]
       .filter(v => v !== null && v !== undefined && String(v).trim() !== '')
@@ -180,9 +184,10 @@ document.addEventListener('DOMContentLoaded', function() {
       }
     });
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([csv], {type: 'text/csv'}));
+    const url = URL.createObjectURL(new Blob([csv], {type: 'text/csv'}));
+    a.href = url;
     a.download = exportFileName(toExport, '.csv', 'provider_data_export'); a.click();
-    URL.revokeObjectURL(a.href);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
   const providerDetailsTable = document.getElementById('providerDetailsTable');
   const locationsList = document.getElementById('locationsList');
@@ -248,9 +253,9 @@ document.addEventListener('DOMContentLoaded', function() {
       const p = result.provider || {};
       const hasVal = loc => loc && Object.values(loc).some(v => v !== null && v !== undefined && v !== '');
       if (hasVal(p.primary_location)) { locationsList.appendChild(locationCard('primary', p.primary_location)); count++; }
-      (p.secondary_locations || []).forEach((loc, i) => { locationsList.appendChild(locationCard('secondary ' + (i+1), loc)); count++; });
-      if (p.secondary_location && !(p.secondary_locations || []).length) { locationsList.appendChild(locationCard('secondary', p.secondary_location)); count++; }
-      (p.covering_locations || []).forEach((loc, i) => { locationsList.appendChild(locationCard('covering ' + (loc.location_number || (i+1)), loc)); count++; });
+      (p.secondary_locations || []).forEach((loc, i) => { if (hasVal(loc)) { locationsList.appendChild(locationCard('secondary ' + (i+1), loc)); count++; } });
+      if (hasVal(p.secondary_location) && !(p.secondary_locations || []).length) { locationsList.appendChild(locationCard('secondary', p.secondary_location)); count++; }
+      (p.covering_locations || []).forEach((loc, i) => { if (hasVal(loc)) { locationsList.appendChild(locationCard('covering ' + (loc.location_number || (i+1)), loc)); count++; } });
     }
     if (!count) locationsList.textContent = 'No locations extracted.';
   }
@@ -259,9 +264,10 @@ document.addEventListener('DOMContentLoaded', function() {
     if (!lastResult) { alert('Extract a form first.'); return; }
     const blob = new Blob([JSON.stringify(lastResult, null, 2)], {type: 'application/json'});
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    const url = URL.createObjectURL(blob);
+    a.href = url;
     a.download = exportFileName([lastResult], '.json', 'provider_extraction'); a.click();
-    URL.revokeObjectURL(a.href);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
 
   if (downloadExcelBtn) downloadExcelBtn.addEventListener('click', function() {
@@ -276,9 +282,10 @@ document.addEventListener('DOMContentLoaded', function() {
       const blob = await r.blob();
       const a = document.createElement('a');
       const results = allResults.length > 1 ? allResults : [lastResult];
-      a.href = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(blob);
+      a.href = url;
       a.download = exportFileName(results, '.xlsx', 'provider_extraction'); a.click();
-      URL.revokeObjectURL(a.href);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       setStatus('Excel downloaded: ' + a.download);
     }).catch(e => { console.error(e); setStatus('Excel export failed: ' + e.message); alert('Excel export failed: ' + e.message); });
   });
@@ -288,6 +295,12 @@ document.addEventListener('DOMContentLoaded', function() {
   function showResults() { resultsSection.style.display = 'block'; }
 
   function updateFromResult(result) {
+    if (result.error) {
+      setStatus('Error: ' + result.error);
+      alert('Error: ' + result.error);
+      return;
+    }
+
     lastResult = result;
     if (rawJsonPre) rawJsonPre.textContent = JSON.stringify(result, null, 2);
     renderProviderDetails(result.provider || {});
@@ -295,12 +308,9 @@ document.addEventListener('DOMContentLoaded', function() {
     taxProfilesList.innerHTML = '—';
     lowConfidenceList.innerHTML = '—';
     notesList.innerHTML = '—';
-
-    if (result.error) {
-      setStatus('Error: ' + result.error);
-      alert('Error: ' + result.error);
-      return;
-    }
+    taxProfilesCard.style.display = 'none';
+    lowConfidenceCard.style.display = 'none';
+    notesCard.style.display = 'none';
 
     // Reference documents (code lists, bulletins, instruction guides) carry no
     // provider data — show a clear notice instead of an empty provider card.
@@ -325,6 +335,8 @@ document.addEventListener('DOMContentLoaded', function() {
       detectedForm.textContent = _ft.label || _ft.key || '—';
       detectionConfidence.textContent = ((_ft.confidence || 0) * 100).toFixed(1) + '%';
       inputMode.textContent = (_ft.inputMode || 'unknown').charAt(0).toUpperCase() + (_ft.inputMode || 'unknown').slice(1);
+      if (ocrPages) ocrPages.textContent = '—';
+      if (matchedPatterns) matchedPatterns.textContent = '—';
       detectionCard.style.display = 'block';
       renderSessionCards(sessionSearch ? sessionSearch.value : '');
       return;
@@ -435,16 +447,18 @@ document.addEventListener('DOMContentLoaded', function() {
         // Multi-file response shape: {results:[...]} — accumulate all in session list
         if (result.results && Array.isArray(result.results)) {
           if (result.results.length > 1) setStatus('Done. Processed ' + result.results.length + ' files — showing first result, all are in the session list below.');
-          updateFromResult(result.results[0] || {});
+          const firstValid = result.results.find(r => r && !r.error) || result.results[0] || {};
+          updateFromResult(firstValid);
           addResultsToSession(result.results);
         } else {
           updateFromResult(result);
           addResultsToSession([result]);
         }
-        showResults();
+        if (lastResult || allResults.length) showResults();
       })
       .catch(error => {
         uploadSection.classList.remove('loading');
+        if (allResults.length) showResults();
         console.error('Error:', error);
         setStatus('Failed: ' + error.message + ' — Is the server running? Start it with: python server.py  (then open http://127.0.0.1:5000/)');
         alert('Upload failed: ' + error.message + '\n\nMake sure the server is running (python server.py) and the page is open at http://127.0.0.1:5000/');
@@ -452,7 +466,7 @@ document.addEventListener('DOMContentLoaded', function() {
   }
 
   // File picker change
-  fileInput.addEventListener('change', function() { extractFiles(fileInput.files); });
+  fileInput.addEventListener('change', function() { extractFiles(fileInput.files); fileInput.value = ''; });
 
   // Clicking the dashed area (but not the dropdowns/inputs inside) opens the picker
   uploadSection.addEventListener('click', function(e) {

@@ -191,9 +191,7 @@ def _ink_only_image(rgb: Image.Image) -> Image.Image | None:
     mask = np.where(colored, 0, 255).astype("uint8")
     out = Image.fromarray(mask, mode="L")
     # Slight upscaling makes disconnected handwriting strokes easier to read.
-    if out.width > 1800:
-        out = out.resize((out.width, out.height), Image.Resampling.LANCZOS)
-    else:
+    if out.width <= 1800:
         out = out.resize((int(out.width * 1.5), int(out.height * 1.5)),
                          Image.Resampling.LANCZOS)
     return out
@@ -323,7 +321,7 @@ def _is_meaningful_widget_value(widget) -> bool:
         ftype = (widget.field_type_string or "").lower()
     except Exception:
         ftype = ""
-    if "check" in ftype or "radio" in ftype or "combo" in ftype and False:
+    if "check" in ftype or "radio" in ftype:
         return False
     value = widget.field_value
     if value is None or isinstance(value, bool):
@@ -605,7 +603,12 @@ def extract_docx_document(data: bytes, filename: str) -> Document:
     for table in doc.tables:
         for row in table.rows:
             cells = []
+            seen_tcs = set()
             for cell in row.cells:
+                tc_id = id(cell._tc)
+                if tc_id in seen_tcs:
+                    continue
+                seen_tcs.add(tc_id)
                 text = " ".join((cell.text or "").split())
                 if text:
                     cells.append(text)
@@ -628,12 +631,19 @@ def extract_docx_document(data: bytes, filename: str) -> Document:
         parts = [p.strip() for p in re.split(r"\s{3,}", text) if p.strip()]
         x = 40.0
         for part in parts:
-            est_w = max(8.0, min(page_width - x - 10, len(part) * 5.2))
+            avail = max(8.0, page_width - x - 10.0)
+            est_w = max(8.0, min(avail, len(part) * 5.2))
             tokens.append(Token(
                 text=part, x0=x, y0=y, x1=x + est_w, y1=y + 10.0,
                 source="synthetic", conf=100.0, page=page_no,
             ))
             x += est_w + 8.0
+            if x >= page_width - 18.0:
+                x = 40.0
+                y += line_h
+                if y + line_h > bottom:
+                    page_no += 1
+                    y = top
         y += line_h
 
     pages: list[PageData] = []
@@ -654,3 +664,16 @@ def extract_docx_document(data: bytes, filename: str) -> Document:
         pages.append(empty)
     return Document(filename=filename, pages=pages, file_type="docx",
                     metadata={"page_count": len(pages), "checkboxes": []})
+
+
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp", ".gif"}
+
+
+def extract_document(data: bytes, filename: str, ocr_mode: str = "auto") -> Document:
+    """Dispatch ingestion by file extension (PDF, DOCX, or image)."""
+    ext = os.path.splitext(filename or "")[1].lower()
+    if ext == ".docx":
+        return extract_docx_document(data, filename)
+    if ext in _IMAGE_EXTS:
+        return extract_image_document(data, filename)
+    return extract_pdf_pages(data, filename, ocr_mode=ocr_mode)

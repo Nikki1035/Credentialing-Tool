@@ -21,7 +21,7 @@ from extractor.profiles import (
     get_form_entry, registry_choices, FORM_REGISTRY,
 )
 from extractor.resolver import resolve_provider
-from extractor.ingest import extract_pdf_pages, ExtractionError
+from extractor.ingest import extract_document, extract_pdf_pages, ExtractionError
 from extractor.models import Document
 
 app = Flask(__name__)
@@ -85,6 +85,7 @@ _PROVIDER_FIELDS = [
     "board_name", "board_expiration_date",
     # License
     "license_number", "license_state", "license_expiration_date",
+    "license_status_code", "license_type", "license_issue_date",
     # Demographics
     "dob", "ssn", "gender",
     # Questionnaire flags
@@ -93,9 +94,10 @@ _PROVIDER_FIELDS = [
     "primary_location", "street", "suite", "city", "state", "zip", "county",
     "secondary_location", "secondary_locations", "covering_locations", "taxonomy",
     # Contact
-    "phone", "fax", "email", "office_manager", "billing_contact",
+    "phone", "fax", "email", "website", "office_manager", "billing_contact",
     # IDs
-    "tax_id", "caqh_id", "dea_number",
+    "tax_id", "individual_tax_id", "group_tax_id", "primary_tax_id",
+    "caqh_id", "dea_number", "medicaid_id", "medicare_id", "upin",
     # Practice
     "practice_name", "group_name_tax", "group_corporate_name",
     # Alias / AKA / other names
@@ -116,7 +118,8 @@ _PROVIDER_FIELDS = [
 _LOCATION_VALUE_KEYS = [
     "street", "suite", "city", "state", "zip", "county", "phone", "fax",
     "email", "hours", "group_npi", "tax_id", "practice_name", "office_manager",
-    "billing_contact", "accepting_new_patients", "handicap_accessible",
+    "billing_contact", "back_office_phone", "site_specific_medicaid",
+    "group_name_tax", "group_number", "accepting_new_patients", "handicap_accessible",
     "telemedicine", "billing_address", "billing_city", "billing_state",
     "billing_zip", "billing_phone", "billing_fax", "billing_email",
 ]
@@ -567,7 +570,7 @@ def api_extract() -> dict:
         for data, fname in doc_data_list:
             try:
                 # ingest -> Document
-                doc = extract_pdf_pages(data, fname, ocr_mode=input_style)
+                doc = extract_document(data, fname, ocr_mode=input_style)
 
                 # One extraction per document, shared by the resolver.
                 extraction = extract_form(doc, form_type=requested_form_type)

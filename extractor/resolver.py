@@ -112,6 +112,21 @@ def _build_provider_summary(fields: Dict[str, Any]) -> Dict[str, Any]:
         v = fields.get(sf)
         if v and v not in specialties:
             specialties.append(v)
+    # Named specialties (primary / secondary / generic) drive the count and the
+    # labelled listing; a bare taxonomy code is not counted as a specialty.
+    primary = fields.get("primary_specialty") or ""
+    secondary = fields.get("secondary_specialty") or ""
+    named: List[str] = []
+    for v in (primary, secondary, fields.get("specialty") or ""):
+        if v and v not in named:
+            named.append(v)
+    labelled: List[str] = []
+    if primary:
+        labelled.append(f"Primary: {primary}")
+    if secondary:
+        labelled.append(f"Secondary: {secondary}")
+    if not labelled:
+        labelled = list(named)
     return {
         "name": name,
         "npi": fields.get("individual_npi") or fields.get("group_npi") or "",
@@ -120,6 +135,10 @@ def _build_provider_summary(fields: Dict[str, Any]) -> Dict[str, Any]:
         "individual_npi": fields.get("individual_npi", "") or "",
         "group_npi": fields.get("group_npi", "") or "",
         "specialties": specialties,
+        "specialty_count": len(named),
+        "primary_specialty": primary,
+        "secondary_specialty": secondary,
+        "specialties_display": "; ".join(labelled),
         "board": {
             "name": fields.get("board_name") or None,
             "expiration": fields.get("board_expiration_date") or None,
@@ -244,6 +263,19 @@ def resolve_provider(
 
     # --- Provider summary ---
     provider = _build_provider_summary(raw_fields)
+
+    # --- Group / office NPI rollup (NPI-2): the global group NPI plus every
+    # per-location group NPI, de-duplicated in discovery order. ---
+    group_npis: List[str] = []
+    if provider.get("group_npi"):
+        group_npis.append(provider["group_npi"])
+    for loc in locations:
+        for g in (loc.get("group_npis")
+                  or ([loc["group_npi"]] if loc.get("group_npi") else [])):
+            if g and g not in group_npis:
+                group_npis.append(g)
+    if group_npis:
+        provider["group_npis"] = group_npis
 
     # --- Low-confidence notes ---
     lcn: List[str] = []

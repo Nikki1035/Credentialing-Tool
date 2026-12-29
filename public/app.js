@@ -159,12 +159,16 @@ document.addEventListener('DOMContentLoaded', function() {
   if (downloadCsvBtn) downloadCsvBtn.addEventListener('click', function() {
     if (!lastResult && !allResults.length) { alert('Extract a form first.'); return; }
     const q = v => '"' + String(v === null || v === undefined ? '' : v).replace(/"/g, '""') + '"';
+    // Street number + street + suite together, then city/state/zip follow.
+    const fullAddress = loc => [loc.street, loc.suite]
+      .filter(v => v !== null && v !== undefined && String(v).trim() !== '')
+      .map(v => String(v).trim()).join(' ');
     let csv = 'First Name,Last Name,AKA,NPI,Tax ID,Address,City,State,Zip,Phone,Fax,Office Hours\n';
     const toExport = allResults.length ? allResults : [lastResult];
     toExport.forEach(res => {
       const p = res.provider || {};
       const row = (taxId, loc) => [p.first_name||'', p.last_name||'', p.aka||p.alias_name||'',
-        p.individual_npi||p.npi||'', taxId||'', loc.street||'', loc.city||'', loc.state||'',
+        p.individual_npi||p.npi||'', taxId||'', fullAddress(loc||{}), loc.city||'', loc.state||'',
         loc.zip||loc.zip_code||'', loc.phone||'', loc.fax||'', loc.hours||''].map(q).join(',') + '\n';
       let n = 0;
       (res.taxProfiles || []).forEach(tp => (tp.locations || []).forEach(loc => { csv += row(tp.taxId, loc); n++; }));

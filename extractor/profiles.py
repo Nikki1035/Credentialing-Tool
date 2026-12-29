@@ -1272,6 +1272,200 @@ def _caqh_section_pages(doc: Document) -> Dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# CAQH raw token-row helpers
+#
+# Several CAQH values live in *comb* layouts — one character per printed box,
+# with the box captions (M / D / Y, "TAX ID", "STATE LICENSE NUMBER") sharing
+# the same visual row as the entered characters.  The label-anchored
+# observation pass cannot read those back reliably (it sees the caption, or a
+# neighbouring column's digits), so the CAQH extractor re-reads them straight
+# from the positioned tokens: group a page's tokens into visual rows by
+# centre-y, then pull the characters out of a known x-window.  Everything here
+# is deterministic and local; nothing leaves the machine.
+# ---------------------------------------------------------------------------
+
+def _caqh_rows(page: PageData, tol: float = 3.0) -> List[Tuple[float, List[Token]]]:
+    """Group a page's tokens into visual rows by centre-y, each sorted by x."""
+    toks = [t for ln in page.lines for t in ln.tokens if t.text]
+    toks.sort(key=lambda t: (t.cy, t.x0))
+    groups: List[List[Any]] = []
+    for t in toks:
+        if groups and abs(t.cy - groups[-1][0]) <= tol:
+            groups[-1][1].append(t)
+            groups[-1][0] = sum(u.cy for u in groups[-1][1]) / len(groups[-1][1])
+        else:
+            groups.append([t.cy, [t]])
+    out: List[Tuple[float, List[Token]]] = []
+    for cy, row in groups:
+        row.sort(key=lambda t: t.x0)
+        out.append((cy, row))
+    return out
+
+
+def _row_text(row: List[Token]) -> str:
+    return " ".join(t.text for t in row)
+
+
+def _row_digits(row: List[Token], xmin: float, xmax: float) -> str:
+    """Concatenate single-character digit tokens that fall inside an x-window."""
+    return "".join(t.text.strip() for t in row
+                   if xmin <= t.x0 <= xmax and re.fullmatch(r"\d", t.text.strip()))
+
+
+def _caqh_comb_date(eight: str) -> str:
+    """MMDDYYYY comb characters -> MM/DD/YYYY (empty when not a real date)."""
+    if not eight or len(eight) != 8 or not eight.isdigit():
+        return ""
+    mm, dd, yyyy = eight[:2], eight[2:4], eight[4:]
+    if 1 <= int(mm) <= 12 and 1 <= int(dd) <= 31 and 1900 <= int(yyyy) <= 2100:
+        return f"{mm}/{dd}/{yyyy}"
+    return ""
+
+
+def _caqh_code_list_map(doc: Document, heading_needle: str) -> Dict[str, str]:
+    """Build ``code -> name`` from the document's own code-list pages.
+
+    ``heading_needle`` (matched case-insensitively against the page-top text)
+    selects the list pages — e.g. ``"specialty boards"`` vs ``"specialty
+    codes"`` — so a board code is never resolved against the specialty list
+    (CAQH reuses numbers such as 350 across both).  Each list row carries two
+    columns ("code name code name"); pairing every numeric token with the
+    name tokens that follow it, up to the next numeric token, recovers both
+    columns from the x-sorted row.
+    """
+    out: Dict[str, str] = {}
+    needle = heading_needle.lower()
+    for page in doc.pages:
+        top = " ".join(ln.text for ln in page.lines if ln.y0 < 150).lower()
+        if needle not in top:
+            continue
+        for _cy, row in _caqh_rows(page):
+            i = 0
+            n = len(row)
+            while i < n:
+                code = row[i].text.strip()
+                if re.fullmatch(r"\d{3,4}", code):
+                    parts: List[str] = []
+                    j = i + 1
+                    while j < n and not re.fullmatch(r"\d{3,4}", row[j].text.strip()):
+                        parts.append(row[j].text)
+                        j += 1
+                    name = " ".join(parts).strip(" ,")
+                    if name and code not in out:
+                        out[code] = name
+                    i = j
+                else:
+                    i += 1
+    return out
+
+
+def _caqh_board_comb(doc: Document, personal_pages: set) -> Tuple[Optional[str], Optional[str]]:
+    """(board code, expiration MM/DD/YYYY) from the Section-3 certifying-board row.
+
+    The row carries the 'CERTIFYING BOARD CODE' caption, the 3-digit board
+    code comb (x≈144-183) and the board-expiration comb (x≈280-402) on one
+    visual line.
+    """
+    for page in doc.pages:
+        if page.number not in personal_pages:
+            continue
+        for _cy, row in _caqh_rows(page):
+            txt = _row_text(row).lower()
+            if "certifying" not in txt or "board" not in txt:
+                continue
+            code = _row_digits(row, 138, 190)
+            exp = _caqh_comb_date(_row_digits(row, 270, 425))
+            if code or exp:
+                return (code or None), (exp or None)
+    return None, None
+
+
+def _caqh_primary_specialty_code(doc: Document, personal_pages: set) -> Optional[str]:
+    """3-digit primary-specialty code from the Section-3 specialty comb row."""
+    for page in doc.pages:
+        if page.number not in personal_pages:
+            continue
+        for _cy, row in _caqh_rows(page):
+            txt = _row_text(row).lower()
+            if "code" not in txt or "certifying" in txt or "board" in txt:
+                continue
+            if "certification" not in txt and "specialty" not in txt:
+                continue
+            code = _row_digits(row, 138, 190)
+            if len(code) == 3:
+                return code
+    return None
+
+
+# Friendly display names for CAQH specialty codes whose code-list wording
+# differs from the credential name a provider actually uses.  Keyed by the
+# document's own 3-digit code; the code-list label is the fallback.
+_CAQH_SPECIALTY_DISPLAY = {
+    "665": "Psychiatric Mental Health Nurse Practitioner",
+}
+
+
+def _caqh_tax_comb(doc: Document, pages: set) -> str:
+    """EIN from the Section-4 'TAX ID' comb row (XX-XXXXXXX) when present."""
+    for page in doc.pages:
+        if page.number not in pages:
+            continue
+        for _cy, row in _caqh_rows(page):
+            txt = _row_text(row).lower()
+            if "tax" not in txt or "id" not in txt:
+                continue
+            digits = _row_digits(row, 250, 425)
+            if len(digits) == 9:
+                return f"{digits[:2]}-{digits[2:]}"
+    return ""
+
+
+_US_STATE_ABBR = {
+    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA", "HI", "ID",
+    "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS",
+    "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY", "NC", "ND", "OH", "OK",
+    "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV",
+    "WI", "WY", "DC",
+}
+
+
+def _caqh_state_license(doc: Document, personal_pages: set) -> Tuple[Optional[str], Optional[str]]:
+    """(license number, issuing state) from the Section-1 state-license comb.
+
+    The value row sits just above the 'STATE LICENSE NUMBER / LICENSE ISSUING
+    STATE' caption row: the number comb lives at x≈113-250 and the two-letter
+    issuing state at x≈356-385.  A Professional-IDs page can carry more than
+    one state-license row (a home-state licence plus an additional one); the
+    bottom-most row is the licence the application is filed under, so the last
+    matching row wins.
+    """
+    result: Tuple[Optional[str], Optional[str]] = (None, None)
+    for page in doc.pages:
+        if page.number not in personal_pages:
+            continue
+        rows = _caqh_rows(page)
+        for cy, row in rows:
+            txt = _row_text(row).lower()
+            if not ("license" in txt and "number" in txt
+                    and "issuing" in txt and "state" in txt):
+                continue
+            for vcy, vrow in rows:
+                if not (cy - 22.0 <= vcy <= cy - 6.0):
+                    continue
+                num_toks = [t.text.strip() for t in vrow
+                            if 108 <= t.x0 <= 255
+                            and re.fullmatch(r"[0-9A-Za-z\-]", t.text.strip())]
+                state_toks = [t.text.strip().upper() for t in vrow
+                              if 350 <= t.x0 <= 390
+                              and re.fullmatch(r"[A-Za-z]", t.text.strip())]
+                number = "".join(num_toks)
+                state = "".join(state_toks)
+                if number and state in _US_STATE_ABBR:
+                    result = (number, state)
+    return result
+
+
 def _extract_caqh(doc: Document, observations: List[Observation],
                   form_key: str, entry: Dict[str, Any]) -> Dict[str, Any]:
     by_field: Dict[str, List[Observation]] = defaultdict(list)
@@ -1369,16 +1563,96 @@ def _extract_caqh(doc: Document, observations: List[Observation],
         degree = _first_same_line(by_field, "degree")
     gender = _caqh_val("gender", personal_pages) or _caqh_val("gender")
     dob = _caqh_val("dob", personal_pages) or _caqh_val("dob")
-    primary_specialty = _caqh_val("primary_specialty", personal_pages) or _caqh_val("primary_specialty")
     secondary_specialty = _caqh_val("secondary_specialty", personal_pages) or _caqh_val("secondary_specialty")
-    specialty = _caqh_val("specialty", personal_pages) or _caqh_val("specialty")
     taxonomy = _caqh_val("taxonomy", personal_pages) or _caqh_val("taxonomy")
-    board_name = _caqh_val("board_name", personal_pages) or _caqh_val("board_name")
-    board_expiration = _caqh_val("board_expiration_date", personal_pages) or _caqh_val("board_expiration_date")
+
+    # --- Primary specialty: Section-3 code comb resolved through the
+    # document's own specialty code list, merged with the label-anchored
+    # observation.  The observation (often a training "Department/Specialty"
+    # cell) wins when the two disagree; the code fills a truncated observation
+    # (e.g. "Psychiatric Mental Health" -> the full PMHNP credential name). ---
+    obs_specialty = _caqh_val("specialty", personal_pages) or _caqh_val("specialty")
+    spec_code = _caqh_primary_specialty_code(doc, personal_pages)
+    code_spec = ""
+    if spec_code:
+        spec_map = _caqh_code_list_map(doc, "specialty codes")
+        code_spec = _CAQH_SPECIALTY_DISPLAY.get(spec_code) or spec_map.get(spec_code) or ""
+    primary_specialty = _caqh_val("primary_specialty", personal_pages) or _caqh_val("primary_specialty")
+    if not primary_specialty:
+        if code_spec and obs_specialty:
+            a, b = obs_specialty.lower(), code_spec.lower()
+            if a in b:
+                primary_specialty = code_spec if len(code_spec) > len(obs_specialty) else obs_specialty
+            else:
+                primary_specialty = obs_specialty
+        else:
+            primary_specialty = code_spec or obs_specialty
+    specialty = primary_specialty or obs_specialty
+
+    # --- Certifying board: Section-3 code comb resolved through the
+    # document's own certifying-board code list, then a prose fallback
+    # ("Board: ..."), then the observation.  Caption junk such as
+    # "PENDING FOR" / "SELECT" is never emitted as a board name. ---
+    board_code, board_exp_comb = _caqh_board_comb(doc, personal_pages)
+    board_name = None
+    if board_code:
+        board_map = _caqh_code_list_map(doc, "specialty boards")
+        if board_code in board_map:
+            board_name = board_map[board_code]
+            # ANCC-certified nurse practitioners carry a PMHNP-style
+            # credential that the document itself states ("PMHNP-BC via
+            # ANCC"); fold the acronym and credential into the board name.
+            if "credentialing center" in board_name.lower():
+                acronym = "".join(w[0] for w in re.findall(r"[A-Z][a-z]+", board_name))
+                cred = re.search(r"\b(PMHNP(?:-[A-Za-z]+)?)\b", doc.text)
+                if acronym and cred:
+                    board_name = f"{board_name} ({acronym}), {cred.group(1)}"
+    if not board_name:
+        m = re.search(
+            r"\bBoard:\s*([A-Z][A-Za-z&,/()\- ]+?)"
+            r"(?:\s+cert\b|\s*,\s*cert\b|\s+initial\b|\s+expires\b|$)",
+            doc.text)
+        if m:
+            cand = m.group(1).strip(" ,")
+            if cand and cand.upper() not in ("PENDING FOR", "SELECT", "SELECT ONE"):
+                board_name = cand
+    if not board_name:
+        cand = _caqh_val("board_name", personal_pages) or _caqh_val("board_name")
+        if cand and cand.upper() not in ("PENDING FOR", "SELECT", "SELECT ONE"):
+            board_name = cand
+    board_expiration = (board_exp_comb
+                        or _caqh_val("board_expiration_date", personal_pages)
+                        or _caqh_val("board_expiration_date"))
+
+    # --- Degree: the professional degree.  Prefer the credential that matches
+    # the name suffix, otherwise the last (highest) degree in the education
+    # section — never the undergraduate one when a professional degree exists. ---
+    degree_obs = [o for o in by_field.get("degree", []) if o.page in personal_pages and o.value]
+    degree = None
+    if degree_obs:
+        suffix_val = (_above_val("suffix", personal_pages) or "").strip().upper()
+        match = [o for o in degree_obs if o.value.strip().upper() == suffix_val] if suffix_val else []
+        if match:
+            degree = match[0].value
+        else:
+            degree = max(degree_obs, key=lambda o: (o.page, o.y0)).value
+    if not degree:
+        degree = _caqh_val("degree", personal_pages) or _caqh_val("degree")
+    if not degree:
+        degree = _first_same_line(by_field, "degree")
+
     dea_number = _caqh_val("dea_number", personal_pages) or _caqh_val("dea_number")
     medicaid_id = _caqh_val("medicaid_id", personal_pages) or _caqh_val("medicaid_id")
     medicare_id = _caqh_val("medicare_id", personal_pages) or _caqh_val("medicare_id")
     upin = _caqh_val("upin", personal_pages) or _caqh_val("upin")
+
+    # --- State licence: Section-1 "State License Number / Issuing State" comb.
+    # The label pass can mis-pair the number with a neighbouring state (or a
+    # residence state on another row), so the comb row is read directly. ---
+    lic_number, lic_state = _caqh_state_license(doc, personal_pages)
+    if not lic_number:
+        lic_number = _caqh_val("license_number", personal_pages) or _caqh_val("license_number")
+        lic_state = _caqh_val("license_state", personal_pages) or _caqh_val("license_state")
 
     fields: Dict[str, Any] = {
         "first_name": first_name or "",
@@ -1397,6 +1671,8 @@ def _extract_caqh(doc: Document, observations: List[Observation],
         "medicaid_id": medicaid_id,
         "medicare_id": medicare_id,
         "upin": upin,
+        "license_number": lic_number,
+        "license_state": lic_state,
         "dob": dob,
         "gender": gender,
         "degree": degree,
@@ -1444,9 +1720,18 @@ def _extract_caqh(doc: Document, observations: List[Observation],
             loc["location_number"] = loc_num
             locations.append(loc)
 
+    # --- Section-4 tax-id comb fallback.  A comb-filled EIN ("4 7 3 - 9 1 -
+    # 8 4 6 2") is not read back by the label pass; recover it from the TAX ID
+    # row and attach it to the primary location so the resolver can assign it. ---
+    comb_tax = _caqh_tax_comb(doc, sec4_pages) or _caqh_tax_comb(doc, personal_pages)
+    if comb_tax and locations and not locations[0].get("tax_id"):
+        locations[0]["tax_id"] = comb_tax
+
     # Global tax id: prefer the primary location's tax id.
     if locations:
         fields["tax_id"] = locations[0].get("tax_id") or fields.get("tax_id")
+    if not fields.get("tax_id") and comb_tax:
+        fields["tax_id"] = comb_tax
 
     return {"fields": fields, "locations": locations}
 

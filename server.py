@@ -184,6 +184,15 @@ def _build_provider_info(resolved: dict) -> dict:
         info.setdefault("npi", npi_val)
         info.setdefault("npi_1", npi_val)
 
+    # Specialty count / labelled listing (primary / secondary / one-two-three)
+    # and the group-NPI (NPI-2) rollup come from the resolver summary so the
+    # UI and exports show them without re-deriving the logic.
+    summary = resolved.get("provider") or {}
+    for key in ("specialty_count", "specialties_display", "group_npis"):
+        val = summary.get(key)
+        if val not in (None, "", [], {}):
+            info[key] = val
+
     return info
 
 
@@ -248,10 +257,13 @@ _PROVIDER_INFO_SECTIONS = [
         ("dea_number", "DEA Number"),
     ]),
     ("NPIs", [
-        ("individual_npi", "Individual NPI"),
-        ("group_npi", "Group NPI"),
+        ("individual_npi", "Individual NPI (NPI-1)"),
+        ("group_npi", "Group NPI (NPI-2)"),
+        ("group_npis", "Group NPIs (All Locations)"),
     ]),
     ("Specialty / Board", [
+        ("specialties_display", "Specialties"),
+        ("specialty_count", "Specialty Count"),
         ("primary_specialty", "Primary Specialty"),
         ("secondary_specialty", "Secondary Specialty"),
         ("specialty", "Specialty"),
@@ -424,12 +436,17 @@ def api_export_excel():
     ws2.append(headers)
     for c in ws2[1]:
         c.font = Font(bold=True)
+    def _full_address(loc):
+        # Street number + street + suite together, then city/state/zip follow.
+        return " ".join(str(p).strip() for p in
+                        (loc.get("street"), loc.get("suite")) if p and str(p).strip())
+
     def _loc_row(prov, tax_id, role, loc, pages="", conf=""):
         return [
             prov.get("first_name") or "", prov.get("last_name") or "",
             prov.get("aka") or prov.get("alias_name") or "",
             prov.get("individual_npi") or prov.get("npi") or "",
-            tax_id or "", loc.get("street", "") or "",
+            tax_id or "", _full_address(loc),
             loc.get("city", "") or "", loc.get("state", "") or "",
             loc.get("zip") or loc.get("zip_code", "") or "", loc.get("phone", "") or "",
             loc.get("fax", "") or "", loc.get("hours", "") or "",

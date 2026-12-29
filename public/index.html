@@ -14,26 +14,46 @@
     </header>
 
     <main>
+      <div class="server-warning" id="serverWarning" style="display:none;">
+        You opened this page as a file (file://). Uploads will be sent to
+        http://127.0.0.1:5000 — make sure the server is running
+        (python server.py), or open http://127.0.0.1:5000/ instead.
+      </div>
+
       <section class="upload-area" id="uploadSection">
         <h2>Upload Form</h2>
         <p>Select one or more provider credentialing forms (PDF, DOCX, or images)</p>
-        <input type="file" id="fileInput" multiple accept=".pdf,.docx,.jpg,.png,.tiff">
-        <p class="hint">or drag & drop files here</p>
+        <label class="choose-btn" for="fileInput">Choose File(s)</label>
+        <input type="file" id="fileInput" multiple accept=".pdf,.docx,.jpg,.jpeg,.png,.tiff,.tif">
+        <div class="selected-files" id="selectedFiles">No file selected</div>
+        <p class="hint">or drag & drop files here — extraction starts automatically after you pick a file</p>
+        <div class="status-text" id="statusText"></div>
 
-        <div class="form-type-chooser" id="formTypeSection" style="display:none;">
+        <div class="form-type-chooser" id="formTypeSection">
           <label for="formType">Form Type</label>
           <select id="formTypeSelect">
             <option value="auto">Auto-detect</option>
             <option value="caqh_application">CAQH Provider Application</option>
             <option value="nh_caqh_data_form">NH CAQH Provider Data Form</option>
-            <option value="illinois_standard">Illinois Standard Form</option>
+            <option value="kentucky_kaper">Kentucky KAPER-1 Provider Evaluation / Reevaluation</option>
             <option value="louisiana_standardized">Louisiana Standardized Credentialing Application</option>
             <option value="texas_standard">Texas Standardized Credentialing Application</option>
+            <option value="oklahoma_uniform">Oklahoma Uniform Credentialing Application</option>
+            <option value="mississippi_participating">Mississippi Participating Physician Application</option>
+            <option value="north_carolina_uniform">North Carolina Uniform Provider Credentialing Application</option>
+            <option value="new_jersey_mc5">New Jersey MC-5 Universal Physician Application</option>
+            <option value="new_jersey_mc6">New Jersey MC-6 Physician Recredentialing Application</option>
+            <option value="illinois_standard">Illinois Uniform Health Care &amp; Hospital Credentials Form</option>
+            <option value="illinois_recredentialing">Illinois Uniform Recredentialing Form</option>
+            <option value="illinois_update">Illinois Uniform Updating Form</option>
+            <option value="oregon_application">Oregon Practitioner Credentialing Application</option>
+            <option value="oregon_recredentialing">Oregon Practitioner Recredentialing Application</option>
             <option value="generic">Generic / Fallback</option>
           </select>
+          <p class="hint">Leave on Auto-detect, or pick a form type if detection is wrong. Reference guides (code lists, bulletins, instructions) are detected but carry no provider data.</p>
         </div>
 
-        <div class="api-params" id="apiParamsSection" style="display:none;">
+        <div class="api-params" id="apiParamsSection">
           <label for="taxId">Tax ID (optional)</label>
           <input type="text" id="taxIdInput" placeholder="e.g. 74-1234567">
         </div>
@@ -55,6 +75,57 @@
           </div>
         </div>
 
+        <div class="detection-card" id="detectionCard" style="display:none;">
+          <h3>Form Detection</h3>
+          <div class="detection-grid">
+            <div class="detection-item">
+              <span class="detection-label">Detected Form:</span>
+              <span class="detection-value" id="detectedForm">—</span>
+            </div>
+            <div class="detection-item">
+              <span class="detection-label">Confidence:</span>
+              <span class="detection-value" id="detectionConfidence">—</span>
+            </div>
+            <div class="detection-item">
+              <span class="detection-label">Input Mode:</span>
+              <span class="detection-value" id="inputMode">—</span>
+            </div>
+            <div class="detection-item">
+              <span class="detection-label">OCR Pages:</span>
+              <span class="detection-value" id="ocrPages">—</span>
+            </div>
+            <div class="detection-item">
+              <span class="detection-label">Matched Patterns:</span>
+              <span class="detection-value" id="matchedPatterns">—</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" id="sessionCard">
+          <h3>Extracted Providers (this session)</h3>
+          <div class="stats-line" id="statsLine">Providers: 0 | Locations: 0 | Tax IDs: 0</div>
+          <input type="text" id="sessionSearch" placeholder="Search by name, Tax ID, NPI, city, state…" class="search-input">
+          <div id="allResultsCards"><p class="subtle">No extractions yet this session. Click a card below after extracting to view its full details.</p></div>
+        </div>
+
+        <div class="export-bar">
+          <button type="button" class="choose-btn" id="downloadExcelBtn">Download Excel (.xlsx)</button>
+          <button type="button" class="choose-btn secondary-btn" id="downloadCsvBtn">Download CSV (old format)</button>
+          <button type="button" class="choose-btn secondary-btn" id="downloadJsonBtn">Download JSON</button>
+        </div>
+
+        <div class="card" id="providerDetailsCard">
+          <h3>Provider Details</h3>
+          <p class="subtle">All extracted provider fields</p>
+          <table class="field-table" id="providerDetailsTable"></table>
+        </div>
+
+        <div class="card" id="locationsCard">
+          <h3>Locations</h3>
+          <p class="subtle">Primary, secondary and covering locations per Tax ID</p>
+          <div id="locationsList">—</div>
+        </div>
+
         <div class="tax-profiles-card" id="taxProfilesCard">
           <h3>Tax ID Profiles</h3>
           <p class="subtle">Locations grouped by Tax ID</p>
@@ -62,6 +133,11 @@
             —
           </div>
         </div>
+
+        <details class="card" id="rawJsonCard">
+          <summary>Raw JSON response</summary>
+          <pre id="rawJsonPre"></pre>
+        </details>
 
         <div class="low-confidence-card" id="lowConfidenceCard">
           <h3>Low-Confidence OCR Notes</h3>

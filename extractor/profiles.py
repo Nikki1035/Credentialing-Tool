@@ -1466,6 +1466,73 @@ def _caqh_state_license(doc: Document, personal_pages: set) -> Tuple[Optional[st
     return result
 
 
+_CAQH_PLACEHOLDER_RE = re.compile(
+    r"\bMMDD\b|\bYYYY\b|\bYYY\b|\bPENDING\b|follow-up|require", re.IGNORECASE)
+
+
+def _caqh_placeholder_junk(value: Optional[str]) -> bool:
+    """True for CAQH comb placeholders / instruction fragments (not data)."""
+    if not value:
+        return True
+    s = value.strip()
+    if not s:
+        return True
+    if re.fullmatch(r"[MDY\d\s.\-/]+", s):
+        return True
+    if _CAQH_PLACEHOLDER_RE.search(s):
+        return True
+    return False
+
+
+def _caqh_alias_junk(value: Optional[str], first: str, middle: str,
+                     last: str) -> bool:
+    """True when a candidate other-name / alias is placeholder or echo junk.
+
+    The CAQH "another name?" block carries MMDDYYYY date-of-use combs.  When
+    no alias was entered the label pass can echo the legal first+middle name
+    back as an other-name, or pick up a lower-case fragment of it from a comb
+    row; none of those is a real alias.
+    """
+    if _caqh_placeholder_junk(value):
+        return True
+    s = str(value).strip()
+    sq = re.sub(r"\s+", "", s).lower()
+    fm = re.sub(r"\s+", "", (first or "") + (middle or "")).lower()
+    if fm and sq == fm:
+        return True
+    legal = re.sub(r"\s+", "", " ".join(x for x in (first, middle, last) if x)).lower()
+    if legal and s.islower() and sq in legal:
+        return True
+    return False
+
+
+def _caqh_type2_npi(doc: Document, pages: set) -> str:
+    """Best Type 2 (group / office) NPI on the given pages.
+
+    The CAQH practice-location footer and the supplemental-bundle headings
+    carry "… Type 2 NPI <digits>".  A heading comb can be clipped to fewer
+    than ten digits; when that happens a full ten-digit value sharing the
+    clipped prefix is recovered from the document prose (the continuation
+    pages restate every entity's Type 2 NPI).
+    """
+    best = ""
+    for page in doc.pages:
+        if page.number not in pages:
+            continue
+        for line in page.lines:
+            for m in re.finditer(r"Type\s*2\s*NPI[:\s]*(\d{6,10})", line.text, re.I):
+                cand = m.group(1)
+                if len(cand) == 10:
+                    return cand
+                if len(cand) > len(best):
+                    best = cand
+    if best and len(best) < 10:
+        for m in re.finditer(r"Type\s*2\s*NPI[:\s]*(\d{10})", doc.text, re.I):
+            if m.group(1).startswith(best):
+                return m.group(1)
+    return best if len(best) == 10 else ""
+
+
 def _extract_caqh(doc: Document, observations: List[Observation],
                   form_key: str, entry: Dict[str, Any]) -> Dict[str, Any]:
     by_field: Dict[str, List[Observation]] = defaultdict(list)
@@ -1553,14 +1620,28 @@ def _extract_caqh(doc: Document, observations: List[Observation],
     middle_name = mn if mn is not None else (omn or "")
     other_middle_name = omn or ""
 
+    # Drop placeholder / echoed "other name" values so an empty "another name?"
+    # block stays empty instead of emitting MMDDYYYY combs or the legal name.
+    if _caqh_alias_junk(other_first_name, first_name, middle_name, last_name):
+        other_first_name = ""
+    if _caqh_alias_junk(other_last_name, first_name, middle_name, last_name):
+        other_last_name = ""
+    if _caqh_alias_junk(other_middle_name, first_name, middle_name, last_name):
+        other_middle_name = ""
+    if _caqh_placeholder_junk(middle_name):
+        middle_name = ""
+
+    # AKA / alias: the "other name" comb above the legal-name rows is junk
+    # unless it is a distinct (mixed-case) name.
+    other_name_val = _above_val("other_name", personal_pages) or _above_val("other_name")
+    if _caqh_alias_junk(other_name_val, first_name, middle_name, last_name):
+        other_name_val = ""
+
     # --- IDs / demographics (personal section; comb/inline/above fills) ---
     caqh_id = _caqh_val("caqh_id", personal_pages) or _caqh_val("caqh_id")
     ssn = _caqh_val("ssn", personal_pages) or _caqh_val("ssn")
     individual_npi = _caqh_val("individual_npi", personal_pages) or _caqh_val("individual_npi")
     group_npi = _caqh_val("group_npi", personal_pages) or _caqh_val("group_npi")
-    degree = _caqh_val("degree", personal_pages) or _caqh_val("degree")
-    if not degree:
-        degree = _first_same_line(by_field, "degree")
     gender = _caqh_val("gender", personal_pages) or _caqh_val("gender")
     dob = _caqh_val("dob", personal_pages) or _caqh_val("dob")
     secondary_specialty = _caqh_val("secondary_specialty", personal_pages) or _caqh_val("secondary_specialty")
@@ -1587,6 +1668,16 @@ def _extract_caqh(doc: Document, observations: List[Observation],
                 primary_specialty = obs_specialty
         else:
             primary_specialty = code_spec or obs_specialty
+    # Prose fallback: the Section-3 footnote and the continuation pages
+    # restate the specialty in plain text ("Primary: Interventional
+    # Cardiology; …").  Used only when neither the code comb nor the label
+    # pass produced a value.
+    if not primary_specialty:
+        m = re.search(r"\bPrimary(?:\s+specialty)?\s*:\s*([A-Z][^\n]+)", doc.text)
+        if m:
+            cand = re.split(r"\s+Secondary\b|\s*[;(]", m.group(1))[0].strip(" ,")
+            if cand and len(cand) < 60 and not _caqh_placeholder_junk(cand):
+                primary_specialty = cand
     specialty = primary_specialty or obs_specialty
 
     # --- Certifying board: Section-3 code comb resolved through the
@@ -1682,8 +1773,8 @@ def _extract_caqh(doc: Document, observations: List[Observation],
         "taxonomy": taxonomy,
         "board_name": board_name,
         "board_expiration_date": board_expiration,
-        "alias_name": _above_val("other_name", personal_pages) or _above_val("other_name"),
-        "aka": _above_val("other_name", personal_pages) or _above_val("other_name"),
+        "alias_name": other_name_val,
+        "aka": other_name_val,
         "billing_address": _above_val("billing_address"),
         "billing_address_line2": _above_val("billing_address_line2"),
         "billing_city": _above_val("billing_city"),
@@ -1714,11 +1805,26 @@ def _extract_caqh(doc: Document, observations: List[Observation],
 
     # --- Supplemental LOCATION # bundles ---
     for bundle in sec["supp_bundles"]:
-        loc_num = _bundle_location_number(bundle["pages"], observations)
+        loc_num = _bundle_location_number(bundle["pages"], observations, doc)
         loc = _build_caqh_location("additional", loc_num, bundle["pages"], by_field, _caqh_val)
         if loc:
             loc["location_number"] = loc_num
+            # Per-location group / office NPI from the bundle heading footer.
+            if not loc.get("group_npi"):
+                g = _caqh_type2_npi(doc, bundle["pages"])
+                if g:
+                    loc["group_npi"] = g
+                    loc["group_npis"] = [g]
             locations.append(loc)
+
+    # --- Global group / office NPI (NPI-2) from the Section-4 footer. ---
+    if not fields.get("group_npi"):
+        g = _caqh_type2_npi(doc, sec4_pages) or _caqh_type2_npi(doc, personal_pages)
+        if g:
+            fields["group_npi"] = g
+    if locations and not locations[0].get("group_npi") and fields.get("group_npi"):
+        locations[0]["group_npi"] = fields["group_npi"]
+        locations[0]["group_npis"] = [fields["group_npi"]]
 
     # --- Section-4 tax-id comb fallback.  A comb-filled EIN ("4 7 3 - 9 1 -
     # 8 4 6 2") is not read back by the label pass; recover it from the TAX ID
@@ -1743,7 +1849,32 @@ def _first_same_line(by_field: Dict[str, List[Observation]], f: str) -> Optional
     return None
 
 
-def _bundle_location_number(pages: set, observations: List[Observation]) -> Optional[int]:
+def _bundle_location_number(pages: set, observations: List[Observation],
+                            doc: Optional[Document] = None) -> Optional[int]:
+    # The "LOCATION # NN" heading comb is the reliable source; the label pass
+    # can read a bare "0" out of it.  Parse the single-character digits that
+    # follow the "#" token on the heading row.
+    if doc is not None:
+        for page in doc.pages:
+            if page.number not in pages:
+                continue
+            for _cy, row in _caqh_rows(page):
+                if not any(t.text.strip().upper().startswith("LOCATION")
+                           for t in row):
+                    continue
+                seen_hash = False
+                digits: List[str] = []
+                for t in row:
+                    txt = t.text.strip()
+                    if txt == "#":
+                        seen_hash = True
+                        continue
+                    if seen_hash and re.fullmatch(r"\d", txt):
+                        digits.append(txt)
+                if digits:
+                    num = int("".join(digits).lstrip("0") or "0")
+                    if num > 0:
+                        return num
     for obs in sorted(observations, key=lambda o: (o.page, o.y0, o.x0)):
         if obs.field == "location_number" and obs.page in pages and obs.value:
             m = re.search(r"(\d+)", obs.value)

@@ -1506,6 +1506,129 @@ def _caqh_alias_junk(value: Optional[str], first: str, middle: str,
     return False
 
 
+_CAQH_DAY_ORDER = ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY",
+                   "FRIDAY", "SATURDAY", "SUNDAY"]
+_CAQH_DAY_SET = set(_CAQH_DAY_ORDER)
+
+
+def _fmt_caqh_time(digits: str, ap: str) -> str:
+    """HHMM + A/P comb characters -> 'H:MM AM/PM' (empty when not a time)."""
+    if len(digits) != 4 or not digits.isdigit():
+        return ""
+    hh, mm = int(digits[:2]), int(digits[2:])
+    if not (1 <= hh <= 12) or not (0 <= mm <= 59):
+        return ""
+    return f"{hh}:{mm:02d} {'AM' if ap == 'A' else 'PM'}"
+
+
+def _caqh_day_times(toks: List[str]) -> str:
+    """One day's comb tokens -> 'start to end' (empty unless both parse)."""
+    groups: List[Tuple[str, str]] = []
+    cur: List[str] = []
+    for t in toks:
+        if re.fullmatch(r"\d", t):
+            cur.append(t)
+        elif t.upper() in ("A", "P"):
+            if cur:
+                groups.append(("".join(cur), t.upper()))
+                cur = []
+    if len(groups) >= 2:
+        start = _fmt_caqh_time(groups[0][0], groups[0][1])
+        end = _fmt_caqh_time(groups[1][0], groups[1][1])
+        if start and end:
+            return f"{start} to {end}"
+    return ""
+
+
+def _caqh_hours(doc: Document, pages: set) -> str:
+    """Office hours from the CAQH day/time comb rows (one location per call).
+
+    Each visual row carries up to two days ("MONDAY … FRIDAY …"); every day
+    name starts a segment and the HHMM+A/P / HHMM+P combs that follow it are
+    the open and close times.  Days with no filled comb are omitted.
+    """
+    found: Dict[str, str] = {}
+    for page in doc.pages:
+        if page.number not in pages:
+            continue
+        for _cy, row in _caqh_rows(page):
+            day: Optional[str] = None
+            seg_toks: List[str] = []
+            segs: List[Tuple[str, List[str]]] = []
+            for t in row:
+                txt = t.text.strip()
+                if txt.upper() in _CAQH_DAY_SET:
+                    if day is not None:
+                        segs.append((day, seg_toks))
+                    day = txt.upper()
+                    seg_toks = []
+                elif day is not None:
+                    seg_toks.append(txt)
+            if day is not None:
+                segs.append((day, seg_toks))
+            for d, toks in segs:
+                times = _caqh_day_times(toks)
+                if times and d not in found:
+                    found[d] = times
+    if not found:
+        return ""
+    return "; ".join(f"{d} {found[d]}" for d in _CAQH_DAY_ORDER if d in found)
+
+
+def _split_comb_letters(toks: List[Token]) -> str:
+    """Re-join one-letter comb tokens, breaking words at lower->upper case."""
+    toks = sorted(toks, key=lambda t: t.x0)
+    if not toks:
+        return ""
+    out = [toks[0].text.strip()]
+    for prev, cur in zip(toks, toks[1:]):
+        pt, ct = prev.text.strip(), cur.text.strip()
+        if len(pt) == 1 and len(ct) == 1 and pt.islower() and ct.isupper():
+            out.append(" ")
+        out.append(ct)
+    return "".join(out).strip()
+
+
+def _caqh_practice_city(doc: Document, pages: set) -> str:
+    """Practice-location city from the Section-4 'CITY' comb row.
+
+    The practice-address block sits at the top of the page, so the first
+    CITY/STATE caption row is the practice one; a lower pay-to / billing block
+    repeats the captions further down and must not win.  The city is typed one
+    letter per comb box (and the label pass often bleeds that row into the
+    street/zip above it), so the letters are re-joined at the lower-to-upper
+    case word boundaries — "KansasCity" -> "Kansas City".
+    """
+    for page in doc.pages:
+        if page.number not in pages:
+            continue
+        rows = _caqh_rows(page)
+        for cy, row in rows:
+            txt = _row_text(row)
+            if not re.search(r"\bCITY\b", txt, re.I) or not re.search(r"\bSTATE\b", txt, re.I):
+                continue
+            state_x = None
+            for t in row:
+                if t.text.strip().upper().startswith("STATE"):
+                    state_x = t.x0
+                    break
+            xmax = state_x if state_x else 440.0
+            best = ""
+            for vcy, vrow in rows:
+                if not (cy - 16.0 <= vcy <= cy - 5.0):
+                    continue
+                letters = [t for t in vrow
+                           if 100 <= t.x0 <= xmax
+                           and re.fullmatch(r"[A-Za-z]", t.text.strip())]
+                cand = _split_comb_letters(letters)
+                if cand and len(cand) > len(best):
+                    best = cand
+            if best and len(best) >= 3 and re.fullmatch(r"[A-Za-z][A-Za-z .\-]*", best):
+                return best
+            break  # only the first (practice) CITY caption counts
+    return ""
+
+
 def _caqh_type2_npi(doc: Document, pages: set) -> str:
     """Best Type 2 (group / office) NPI on the given pages.
 
@@ -1801,6 +1924,10 @@ def _extract_caqh(doc: Document, observations: List[Observation],
     if sec4_pages:
         prim = _build_caqh_location("primary", None, sec4_pages, by_field, _caqh_val)
         if prim:
+            if not prim.get("hours"):
+                h = _caqh_hours(doc, sec4_pages)
+                if h:
+                    prim["hours"] = h
             locations.append(prim)
 
     # --- Supplemental LOCATION # bundles ---
@@ -1809,6 +1936,10 @@ def _extract_caqh(doc: Document, observations: List[Observation],
         loc = _build_caqh_location("additional", loc_num, bundle["pages"], by_field, _caqh_val)
         if loc:
             loc["location_number"] = loc_num
+            if not loc.get("hours"):
+                h = _caqh_hours(doc, bundle["pages"])
+                if h:
+                    loc["hours"] = h
             # Per-location group / office NPI from the bundle heading footer.
             if not loc.get("group_npi"):
                 g = _caqh_type2_npi(doc, bundle["pages"])
@@ -1838,6 +1969,15 @@ def _extract_caqh(doc: Document, observations: List[Observation],
         fields["tax_id"] = locations[0].get("tax_id") or fields.get("tax_id")
     if not fields.get("tax_id") and comb_tax:
         fields["tax_id"] = comb_tax
+
+    # Practice-block city from the CITY comb row.  The label pass bleeds the
+    # letter-comb city into the street/zip row and can fall through to a lower
+    # pay-to / billing block's city ("Leawood"); the practice-row comb is the
+    # authoritative one ("Overland Park", "Kansas City").
+    for loc in locations:
+        city = _caqh_practice_city(doc, set(loc.get("pages") or []))
+        if city:
+            loc["city"] = city
 
     return {"fields": fields, "locations": locations}
 

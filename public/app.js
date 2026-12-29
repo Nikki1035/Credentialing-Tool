@@ -163,17 +163,43 @@ document.addEventListener('DOMContentLoaded', function() {
       if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
       return '"' + s.replace(/"/g, '""') + '"';
     };
-    // Street number + street + suite together, then city/state/zip follow.
+    // Street number + street + suite together.
     const fullAddress = loc => [loc.street, loc.suite]
       .filter(v => v !== null && v !== undefined && String(v).trim() !== '')
       .map(v => String(v).trim()).join(' ');
-    let csv = 'First Name,Last Name,AKA,NPI,Tax ID,Address,City,State,Zip,Phone,Fax,Office Hours\n';
+    const normalizeRole = role => {
+      const r = (role || '').toLowerCase();
+      return (r === 'additional' || r === 'secondary') ? 'secondary' : role || '';
+    };
+    // New column order per work.md 0.1.5:
+    // Office Name, Group NPI, Tax ID, Address, City, State, Zip, Phone, Fax,
+    // Office Manager, Office Hours, Office Email, Role, Confidence, Pages
+    let csv = 'Office Name,Group NPI,Tax ID,Address,City,State,Zip,Phone,Fax,Office Manager,Office Hours,Office Email,Role,Confidence,Pages\n';
     const toExport = allResults.length ? allResults : [lastResult];
     toExport.forEach(res => {
       const p = res.provider || {};
-      const row = (taxId, loc) => [p.first_name||'', p.last_name||'', p.aka||p.alias_name||'',
-        p.individual_npi||p.npi||'', taxId||'', fullAddress(loc||{}), loc.city||'', loc.state||'',
-        loc.zip||loc.zip_code||'', loc.phone||'', loc.fax||'', loc.hours||''].map(q).join(',') + '\n';
+      const row = (taxId, loc) => {
+        const officeName = loc.practice_name || p.practice_name || '';
+        const groupNPIs = loc.group_npis || (loc.group_npi ? [loc.group_npi] : []);
+        const groupNPI = groupNPIs.length ? groupNPIs.join(', ') : (p.group_npi || '');
+        return [
+          officeName,
+          groupNPI,
+          taxId || loc.tax_id || '',
+          fullAddress(loc || {}),
+          loc.city || '',
+          loc.state || '',
+          loc.zip || loc.zip_code || '',
+          loc.phone || '',
+          loc.fax || '',
+          loc.office_manager || '',
+          loc.hours || '',
+          loc.email || '',
+          normalizeRole(loc.role),
+          loc.confidence || '',
+          (loc.pages || []).join(', ')
+        ].map(q).join(',') + '\n';
+      };
       let n = 0;
       (res.taxProfiles || []).forEach(tp => (tp.locations || []).forEach(loc => { csv += row(tp.taxId, loc); n++; }));
       if (!n) {

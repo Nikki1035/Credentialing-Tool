@@ -431,32 +431,65 @@ def api_export_excel():
     ws_info = wb.create_sheet("Provider Info")
     _write_provider_info(ws_info, payloads)
 
-    # --- Sheet 3: Locations (old export columns first, then extra real fields) ---
+    # --- Sheet 3: Locations (restructured per work.md 0.1.5) ---
     ws2 = wb.create_sheet("Locations")
-    headers = ["First Name", "Last Name", "AKA", "NPI", "Tax ID", "Address",
-               "City", "State", "Zip", "Phone", "Fax", "Office Hours",
-               "Suite", "County", "Email", "Group NPIs", "Role", "Pages", "Confidence"]
+    # Column order per work.md:
+    # 1. Office name (location/practice name, NOT provider first/last name)
+    # 2. Group NPI (NOT provider/individual NPI)
+    # 3. Tax ID
+    # 4. Address (street + suite)
+    # 5. City
+    # 6. State
+    # 7. Zip
+    # 8. Phone number
+    # 9. Fax number
+    # 10. Office manager name
+    # 11. Office hours
+    # 12. Office email
+    # 13. Role (primary / secondary / additional — treat secondary and additional as the same)
+    # 14. Confidence rate
+    # 15. Page numbers
+    headers = ["Office Name", "Group NPI", "Tax ID", "Address", "City", "State", "Zip",
+               "Phone", "Fax", "Office Manager", "Office Hours", "Office Email",
+               "Role", "Confidence", "Pages"]
     ws2.append(headers)
     for c in ws2[1]:
         c.font = Font(bold=True)
+
     def _full_address(loc):
-        # Street number + street + suite together, then city/state/zip follow.
+        # Street number + street + suite together.
         return " ".join(str(p).strip() for p in
                         (loc.get("street"), loc.get("suite")) if p and str(p).strip())
 
+    def _normalize_role(role: str) -> str:
+        """Normalize role: secondary and additional -> secondary."""
+        r = (role or "").lower()
+        if r in ("additional", "secondary"):
+            return "secondary"
+        return role or ""
+
     def _loc_row(prov, tax_id, role, loc, pages="", conf=""):
+        # Office name: prefer practice_name from location, fall back to provider's practice_name
+        office_name = loc.get("practice_name") or prov.get("practice_name") or ""
+        # Group NPI: prefer location's group_npi/group_npis, fall back to provider's group_npi
+        group_npis = loc.get("group_npis") or ([loc["group_npi"]] if loc.get("group_npi") else [])
+        group_npi = ", ".join(group_npis) if group_npis else (prov.get("group_npi") or "")
         return [
-            prov.get("first_name") or "", prov.get("last_name") or "",
-            prov.get("aka") or prov.get("alias_name") or "",
-            prov.get("individual_npi") or prov.get("npi") or "",
-            tax_id or "", _full_address(loc),
-            loc.get("city", "") or "", loc.get("state", "") or "",
-            loc.get("zip") or loc.get("zip_code", "") or "", loc.get("phone", "") or "",
-            loc.get("fax", "") or "", loc.get("hours", "") or "",
-            loc.get("suite", "") or "", loc.get("county", "") or "",
+            office_name,
+            group_npi,
+            tax_id or loc.get("tax_id") or "",
+            _full_address(loc),
+            loc.get("city", "") or "",
+            loc.get("state", "") or "",
+            loc.get("zip") or loc.get("zip_code", "") or "",
+            loc.get("phone", "") or "",
+            loc.get("fax", "") or "",
+            loc.get("office_manager", "") or "",
+            loc.get("hours", "") or "",
             loc.get("email", "") or "",
-            ", ".join(loc.get("group_npis") or []) or (loc.get("group_npi") or ""),
-            role or "", ", ".join(str(p) for p in (pages or [])), conf,
+            _normalize_role(role),
+            conf,
+            ", ".join(str(p) for p in (pages or [])),
         ]
     rows = []
     for pl in payloads:

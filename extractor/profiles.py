@@ -663,6 +663,36 @@ def _pick_best(cands: List[Observation]) -> Optional[Observation]:
         _PICK_METHOD_PREF.get(o.method, 4), -o.confidence, o.page, o.y0, o.x0))
 
 
+def _looks_like_address_or_practice(val: str) -> bool:
+    """Return True if the value looks like an address or practice name rather
+    than a medical specialty.  Used to filter out location bleed into specialty
+    fields (e.g., LA form additional locations)."""
+    v = val.strip()
+    if not v:
+        return False
+    # Contains a street number (starts with digits)
+    if re.match(r"^\d+\s", v):
+        return True
+    # Contains a comma-separated address pattern with zip code
+    if "," in v and re.search(r"\b\d{5}\b", v):
+        return True
+    # Contains "Practice Name, Street Address City" pattern (1 comma, then street address)
+    # e.g., "Lakeside Community Clinic, 88 Harbor Point Road Springfield"
+    if "," in v:
+        after_comma = v.split(",", 1)[1].strip()
+        # Check if after comma contains a street address (number + street name + street type)
+        # Pattern: number followed by words ending in a street type
+        if re.search(r"\d+\s+.*\b(?:Drive|Road|Rd|Street|St|Avenue|Ave|Boulevard|Blvd|Parkway|Point|Center|Centre|Lane|Ln|Way|Circle|Cir)\b", after_comma, re.I):
+            return True
+    # Contains "Suite" or "Apt" followed by number/letter
+    if re.search(r"\b[Ss]uite\s+[A-Za-z0-9\-]+", v) or re.search(r"\b[Aa]pt\s+[A-Za-z0-9\-]+", v):
+        return True
+    # Contains "Medical Center", "Hospital", "Clinic" followed by address-like pattern
+    if re.search(r"\b(?:Medical Center|Hospital|Clinic)\b.*,\s*\d+\s+.*\b(?:Drive|Road|Rd|Street|St|Avenue|Ave|Boulevard|Blvd|Parkway|Point|Center|Centre|Lane|Ln|Way|Circle|Cir)\b", v, re.I):
+        return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Person-name resolution
 # ---------------------------------------------------------------------------
@@ -961,11 +991,48 @@ def _build_location(key: str, seg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not has_data:
         return None
     _fold_street_number(loc)
+
+    # --- LA form suite/city bleed fix ---
+    # The LA form has adjacent Suite/City columns; the Suite "below" observation
+    # often captures the City value (e.g., "Springfield" instead of "210").
+    # If suite value equals the city value (case-insensitive), it's a bleed.
+    # Also if suite contains a state abbreviation, it's a bleed.
+    suite_val = loc.get("suite", "")
+    city_val = loc.get("city", "")
+    street_val = loc.get("street", "")
+    suite_is_bleed = False
+    if suite_val and city_val and suite_val.strip().lower() == city_val.strip().lower():
+        suite_is_bleed = True
+    elif suite_val and re.search(r"\b[A-Z]{2}\b", suite_val):
+        suite_is_bleed = True
+
+    if suite_is_bleed:
+        loc["suite"] = ""
+        # Extract suite from street if present (e.g., "123 Main St, Suite 210")
+        m = re.search(r"\b[Ss]uite\s+([A-Za-z0-9\-]+)", street_val)
+        if m:
+            loc["suite"] = m.group(1)
+            # Remove the suite part from street for clean output
+            loc["street"] = re.sub(r"\s*,?\s*[Ss]uite\s+[A-Za-z0-9\-]+", "", street_val).strip()
+
+    # Also clean up city if it has trailing state abbreviation
+    if city_val:
+        # Remove trailing state abbreviation from city (e.g., "Springfield IL" -> "Springfield")
+        loc["city"] = re.sub(r"\s+[A-Z]{2}$", "", city_val).strip()
+
     # Require a real address core so "N/A" fragments and heading bleed never
-    # become locations of their own.
-    core = loc.get("street") or loc.get("city") or (loc.get("state") and loc.get("zip"))
+    # become locations of their own.  The core must have a street OR (city AND state)
+    # to avoid accepting garbage like city="Nights" or city="SEND GENERAL".
+    core = loc.get("street") or (loc.get("city") and loc.get("state"))
     if not core:
         return None
+
+    # Additional validation: reject locations with clearly garbage city values
+    garbage_cities = {"nights", "send general", "beeper number", "of medicine",
+                      "primary admitting facility", "health in primary care"}
+    if loc.get("city", "").strip().lower() in garbage_cities:
+        return None
+
     loc["group_npis"] = [loc["group_npi"]] if loc.get("group_npi") else []
     loc["confidence"] = round(sum(confs) / len(confs), 3) if confs else 0.8
     loc["low_confidence"] = any(o.low_confidence for o in seg["observations"])
@@ -1005,14 +1072,17 @@ def _build_global_fields(observations: List[Observation], locations: List[Dict[s
 
     fields: Dict[str, Any] = {}
     for field in _GLOBAL_FIELDS:
-        best = _pick_best(by_field.get(field, []))
+        cands = by_field.get(field, [])
+        # Filter out address-like observations for specialty fields before picking
+        if field in ("specialty", "primary_specialty", "secondary_specialty"):
+            cands = [o for o in cands if not _looks_like_address_or_practice(o.value or "")]
+        best = _pick_best(cands)
         if best is not None and best.value:
             fields[field] = best.value
         # Specialty fragments: a reference/colleague table can split "Internal
         # Medicine" into "Internal" and win on method rank; prefer the full
         # multi-word value at near-equal confidence.
         if field in ("specialty", "primary_specialty", "secondary_specialty"):
-            cands = by_field.get(field, [])
             if best is not None and best.value and len(cands) > 1:
                 alt = None
                 for o in cands:
@@ -1025,6 +1095,36 @@ def _build_global_fields(observations: List[Observation], locations: List[Dict[s
                         alt = o
                 if alt is not None:
                     fields[field] = alt.value
+
+    # Fallback: if generic "specialty" is empty or looks like a practice name,
+    # but "primary_specialty" is set and valid, use primary_specialty.
+    # This handles cases where additional location blocks bleed practice names
+    # into the generic specialty field (e.g., LA form).
+    primary_spec = fields.get("primary_specialty", "")
+    generic_spec = fields.get("specialty", "")
+    if primary_spec:
+        if not generic_spec or _looks_like_address_or_practice(generic_spec):
+            fields["specialty"] = primary_spec
+        else:
+            # Also catch practice names that don't have address patterns but contain
+            # practice/organization keywords (Institute, Clinic, Hospital, Group, etc.)
+            practice_keywords = ["institute", "clinic", "hospital", "group", "associates",
+                                 "center", "centre", "medical", "health", "partners",
+                                 "physicians", "practice", "llc", "pllc", "pa", "pc"]
+            if any(kw in generic_spec.lower() for kw in practice_keywords):
+                # But don't override if generic_spec looks like a valid specialty
+                # (e.g., "Sports Medicine" contains "medicine" but is a specialty)
+                specialty_keywords = ["medicine", "surgery", "psychiatry", "cardiology",
+                                      "neurology", "oncology", "pediatrics", "radiology",
+                                      "pathology", "anesthesiology", "emergency",
+                                      "family", "internal", "obstetrics", "gynecology",
+                                      "orthopedic", "dermatology", "ophthalmology",
+                                      "urology", "ent", "allergy", "immunology",
+                                      "rheumatology", "endocrinology", "gastroenterology",
+                                      "pulmonology", "nephrology", "hematology"]
+                is_valid_specialty = any(kw in generic_spec.lower() for kw in specialty_keywords)
+                if not is_valid_specialty:
+                    fields["specialty"] = primary_spec
 
     # Resolve the person identity robustly (labels + email/combined-name
     # signals) before composing display names.

@@ -824,6 +824,26 @@ def _resolve_names(by_field: Dict[str, List[Observation]], fields: Dict[str, Any
                     and not _looks_like_name_code(v)):
                 last_obs = o
                 break
+    # NJ MC-6 layout: the "(Last)" caption is mis-aligned with the value row,
+    # so the surname is captured as a person_name observation sitting on the
+    # first-name row, while the labelled last_name is multi-word bleed from a
+    # lower "Corporate Name" row ("Hill Country Orthopedic Associates" ->
+    # "Country Orthopedic").  When the labelled last name is on a different
+    # row than the first name and is a multi-word fragment, prefer the
+    # same-row person_name surname.
+    if (last_obs is not None and first_obs is not None
+            and last_obs.page == first_obs.page
+            and abs(last_obs.y0 - first_obs.y0) > 15
+            and len(last_obs.value.split()) >= 2):
+        for o in by_field.get("person_name", []):
+            v = o.value.strip()
+            if (v and o.page == first_obs.page and abs(o.y0 - first_obs.y0) <= 6
+                    and " " not in v and v[0].isupper() and len(v) >= 3
+                    and re.fullmatch(r"[A-Za-z][A-Za-z.'’\-]+", v)
+                    and v.lower() not in _NAME_STOPWORDS
+                    and not _looks_like_name_code(v)):
+                last_obs = o
+                break
     if first_obs is not None:
         fields["first_name"] = first_obs.value
     if last_obs is not None:

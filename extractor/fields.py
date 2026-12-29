@@ -1327,6 +1327,12 @@ def _caption_rows(doc: Document) -> set[tuple[int, int]]:
     return out
 
 
+# Checkbox / affirmative marks that must never be pulled into a column value
+# by the wide-value tail recovery in _column_candidates.
+_RECOVERY_CHROME = {"yes", "no", "x", "na", "n/a", "none", "true", "false",
+                    "checked", "unchecked", "select", "initial"}
+
+
 def _column_candidates(hit: _LabelHit, lines: list[Line], col_x0: float, col_x1: float,
                        above: bool, window: float = 60.0,
                        next_x0: Optional[float] = None,
@@ -1388,9 +1394,26 @@ def _column_candidates(hit: _LabelHit, lines: list[Line], col_x0: float, col_x1:
             # Comb letters (single characters) are exempt: a comb value such as
             # "1 2 0 0" spans toward the next caption but belongs to this one.
             ref = hit.x0
-            col_tokens = [t for t in col_tokens
-                          if len(t.text) == 1
-                          or abs(t.x0 - ref) <= abs(next_x0 - t.x0)]
+            kept = [t for t in col_tokens
+                    if len(t.text) == 1
+                    or abs(t.x0 - ref) <= abs(next_x0 - t.x0)]
+            # A wide value's tail is dropped above only because it sits right of
+            # this label's LEFT edge and so measures closer to the next caption
+            # ("Hill Country Orthopedic Associates," | "PA" before the next
+            # column).  Recover tokens that are contiguous with the kept run's
+            # right end — they belong to this value, not the next column.
+            if kept:
+                kept_ids = {id(t) for t in kept}
+                dropped = [t for t in col_tokens if id(t) not in kept_ids]
+                right_x1 = max(t.x1 for t in kept)
+                for t in sorted(dropped, key=lambda t: t.x0):
+                    # never pull a checkbox / affirmative mark into the value
+                    if t.text.strip(" .").lower() in _RECOVERY_CHROME:
+                        continue
+                    if right_x1 <= t.x0 <= right_x1 + 20.0:
+                        kept.append(t)
+                        right_x1 = t.x1
+            col_tokens = kept
         # Recover a token orphaned just left of the column when it is
         # contiguous with the selected run: value rows sometimes sit left of
         # their (City) header, so "Overland" ends a few points before "Park"
